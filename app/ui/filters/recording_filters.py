@@ -15,7 +15,8 @@ class RecordingFilters:
             and recording.monitor_status
             and not recording.is_recording
             and recording.status_info not in RecordingCardState.ERROR_STATUSES
-            and recording.status_info != RecordingStatus.NOT_IN_SCHEDULED_CHECK
+            and recording.status_info
+            not in (RecordingStatus.NOT_IN_SCHEDULED_CHECK, RecordingStatus.AWAITING_ROOM_STATUS)
         )
 
     @staticmethod
@@ -25,7 +26,8 @@ class RecordingFilters:
             and not recording.paused_today
             and recording.monitor_status
             and recording.status_info not in RecordingCardState.ERROR_STATUSES
-            and recording.status_info != RecordingStatus.NOT_IN_SCHEDULED_CHECK
+            and recording.status_info
+            not in (RecordingStatus.NOT_IN_SCHEDULED_CHECK, RecordingStatus.AWAITING_ROOM_STATUS)
         )
 
     @staticmethod

@@ -48,8 +48,6 @@ class KuaishouLiveStream(KwaiLiveStream):
             "live_url": url,
             "anchor_name": author.get("name", ""),
         }
-        if not result["anchor_name"]:
-            raise RuntimeError("快手直播页缺少主播信息，请检查登录状态或访问限制")
         live_stream = room_data.get("liveStream") or {}
         play_urls = live_stream.get("playUrls")
         if play_urls:
@@ -59,10 +57,18 @@ class KuaishouLiveStream(KwaiLiveStream):
                 adaptation_set = play_urls[0].get("adaptationSet") or {}
             representations = [item for item in adaptation_set.get("representation") or [] if item.get("url")]
             if representations:
+                if not result["anchor_name"]:
+                    raise RuntimeError("快手直播页缺少主播信息，请检查登录状态或访问限制")
                 result.update({"flv_url_list": representations, "is_live": True})
                 return result
 
         # The page can report living=False even while it supplies a live stream.
-        if author.get("living") is False:
+        if author.get("living") is False or re.search(r">\s*主播尚未开播，可以观看其他直播\s*<", html):
+            result["room_status"] = "offline"
             return result
+        if "author" in room_data and not author and not live_stream:
+            result["room_status"] = "pending"
+            return result
+        if not result["anchor_name"]:
+            raise RuntimeError("快手直播页缺少主播信息，请检查登录状态或访问限制")
         raise RuntimeError("快手直播间未返回可用直播流，无法确认开播状态")

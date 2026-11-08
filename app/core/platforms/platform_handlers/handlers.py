@@ -124,6 +124,14 @@ class KuaishouHandler(PlatformHandler):
         if not self.live_stream:
             self.live_stream = KuaishouLiveStream(proxy_addr=self.proxy, cookies=self.cookies)
         json_data = await self.live_stream.fetch_web_stream_data(url=live_url, on_cookies=on_cookies)
+        if not json_data["anchor_name"]:
+            return StreamData(
+                platform="快手直播",
+                anchor_name="",
+                live_url=live_url,
+                is_live=False,
+                extra={"room_status": json_data["room_status"]},
+            )
         return await self.live_stream.fetch_stream_url(json_data, self.record_quality)
 
 

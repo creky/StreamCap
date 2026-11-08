@@ -17,6 +17,8 @@ class RecordingCardState:
             return CardStateType.ERROR
         elif recording.is_checking:
             return CardStateType.CHECKING
+        elif recording.monitor_status and recording.status_info == RecordingStatus.AWAITING_ROOM_STATUS:
+            return CardStateType.MONITORING
         elif recording.is_live and recording.monitor_status and not recording.is_recording:
             return CardStateType.LIVE
         elif (
@@ -37,6 +39,7 @@ class RecordingCardState:
             CardStateType.ERROR: ft.Colors.RED,
             CardStateType.LIVE: ft.Colors.BLUE,
             CardStateType.OFFLINE: ft.Colors.AMBER,
+            CardStateType.MONITORING: ft.Colors.AMBER,
             CardStateType.STOPPED: ft.Colors.GREY_200,
             CardStateType.CHECKING: ft.Colors.PURPLE,
         }
@@ -70,6 +73,11 @@ class RecordingCardState:
             },
             CardStateType.OFFLINE: {
                 "text": language_dict.get("offline"),
+                "bgcolor": ft.Colors.AMBER,
+                "text_color": ft.Colors.BLACK,
+            },
+            CardStateType.MONITORING: {
+                "text": language_dict.get("AWAITING_ROOM_STATUS"),
                 "bgcolor": ft.Colors.AMBER,
                 "text_color": ft.Colors.BLACK,
             },

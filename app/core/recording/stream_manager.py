@@ -465,7 +465,8 @@ class LiveStreamRecorder:
                 stream_info = await handler.get_stream_info(self.live_url)
             last_stream_info = stream_info
 
-            if stream_info and (stream_info.extra or {}).get("account_status"):
+            extra = (stream_info.extra or {}) if stream_info else {}
+            if extra.get("account_status") or (self.platform_key == "kuaishou" and extra.get("room_status")):
                 self.recording.is_checking = False
                 return stream_info
 

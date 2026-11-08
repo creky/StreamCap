@@ -560,7 +560,17 @@ class RecordingManager:
             if stream_info and getattr(stream_info, "live_url", None) and recording.live_url != stream_info.live_url:
                 recording.live_url = stream_info.live_url
                 self.services.run_coro(self.persist_recordings())
-            if not stream_info or not stream_info.anchor_name:
+            room_status = (
+                (stream_info.extra or {}).get("room_status") if platform_key == "kuaishou" and stream_info else None
+            )
+            if room_status == "pending":
+                recording.status_info = (
+                    RecordingStatus.AWAITING_ROOM_STATUS
+                    if recording.monitor_status
+                    else RecordingStatus.STOPPED_MONITORING
+                )
+                return
+            if not stream_info or (not stream_info.anchor_name and room_status != "offline"):
                 account_status = (stream_info.extra or {}).get("account_status") if stream_info else None
                 if account_status:
                     recording.account_status = account_status
@@ -583,7 +593,7 @@ class RecordingManager:
             if recording.account_status:
                 recording.account_status = None
                 self.services.run_coro(self.persist_recordings())
-            if self.settings.user_config.get("remove_emojis"):
+            if stream_info.anchor_name and self.settings.user_config.get("remove_emojis"):
                 stream_info.anchor_name = utils.clean_name(stream_info.anchor_name, self._["live_room"])
 
             anchor_name = stream_info.anchor_name.strip()

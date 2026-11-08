@@ -440,7 +440,9 @@ class RecordingCardManager:
             else:
                 if recording.monitor_status:
                     await self.app.record_manager.check_if_live(recording)
-                    if recording.is_live:
+                    if recording.status_info == RecordingStatus.AWAITING_ROOM_STATUS:
+                        await self.app.snack_bar.show_snack_bar(self._["AWAITING_ROOM_STATUS"])
+                    elif recording.is_live:
                         self.app.record_manager.start_update(recording)
                         await self.app.snack_bar.show_snack_bar(self._["pre_record_tip"], bgcolor=ft.Colors.PRIMARY)
                     else:

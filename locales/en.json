@@ -123,6 +123,7 @@
     "status_notify": "Live room status update notification",
     "STOPPED_MONITORING": "Monitoring Stopped",
     "MONITORING": "Monitoring In Progress",
+    "AWAITING_ROOM_STATUS": "Monitoring",
     "RECORDING": "Recording In Progress",
     "NOT_RECORDING": "Is living, not Recording",
     "STATUS_CHECKING": "Live Status Checking In Progres",

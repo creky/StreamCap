@@ -6,6 +6,7 @@ class CardStateType(Enum):
     ERROR = "error"
     LIVE = "live"
     OFFLINE = "offline"
+    MONITORING = "monitoring"
     STOPPED = "stopped"
     CHECKING = "checking"
     UNKNOWN = "unknown"
@@ -14,6 +15,7 @@ class CardStateType(Enum):
 class RecordingStatus:
     STOPPED_MONITORING = "STOPPED_MONITORING"
     MONITORING = "MONITORING"
+    AWAITING_ROOM_STATUS = "AWAITING_ROOM_STATUS"
     RECORDING = "RECORDING"
     NOT_RECORDING = "NOT_RECORDING"
     NOT_RECORDING_TODAY = "NOT_RECORDING_TODAY"
