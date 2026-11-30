@@ -1,6 +1,7 @@
 import asyncio
 from collections.abc import Awaitable, Callable
 
+import httpx
 import streamget
 from deprecated import deprecated
 from streamget.platforms.douyin.live_stream import DouyinIdentityError
@@ -8,7 +9,7 @@ from streamget.platforms.douyin.live_stream import DouyinIdentityError
 from ....utils.logger import logger
 from ..douyin import DouyinLiveStream
 from ..errors import trace_error_decorator
-from ..kuaishou import KuaishouLiveStream, resolve_kuaishou_profile
+from ..kuaishou import KuaishouLiveStream, KuaishouLoginError, resolve_kuaishou_profile
 from .base import PlatformHandler, StreamData
 
 
@@ -123,19 +124,35 @@ class KuaishouHandler(PlatformHandler):
         live_url: str,
         on_cookies: Callable[[dict[str, str]], Awaitable[None]] | None = None,
         profile_url: str | None = None,
+        room_query=None,
     ) -> StreamData:
         if not self.live_stream:
             self.live_stream = KuaishouLiveStream(proxy_addr=self.proxy, cookies=self.cookies)
-        live_url, resolved_profile = await resolve_kuaishou_profile(live_url, self.proxy)
-        profile_url = resolved_profile or profile_url
-        json_data = await self.live_stream.fetch_profile_stream(profile_url, live_url) if profile_url else None
-        if not json_data:
-            json_data = await self.live_stream.fetch_web_stream_data(url=live_url, on_cookies=on_cookies)
-        if not json_data["anchor_name"]:
+        async def load(profile):
+            room_url, resolved = await resolve_kuaishou_profile(live_url, self.proxy)
+            profile = resolved or profile
+            if profile:
+                try:
+                    data = await self.live_stream.fetch_profile_stream(profile, room_url)
+                except (httpx.HTTPError, KuaishouLoginError):
+                    data = None
+                if data:
+                    return data
+            return await self.live_stream.fetch_web_stream_data(url=room_url, on_cookies=on_cookies)
+
+        try:
+            json_data = await room_query(load) if room_query else await load(profile_url)
+        except KuaishouLoginError:
+            json_data = {"room_status": "login_required"}
+        except httpx.TimeoutException:
+            json_data = {"room_status": "timeout"}
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"快手网页请求失败：{type(exc).__name__}") from exc
+        if not json_data.get("anchor_name"):
             return StreamData(
                 platform="快手直播",
                 anchor_name="",
-                live_url=live_url,
+                live_url=json_data.get("live_url", live_url),
                 is_live=False,
                 extra={"room_status": json_data["room_status"]},
             )

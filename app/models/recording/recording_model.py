@@ -62,6 +62,7 @@ class Recording:
         self.video_bitrate = video_bitrate
         self.platform_user_id = platform_user_id
         self.kuaishou_profile_url = None
+        self.kuaishou_resume_time = ""
         self.duplicate_names = []
         self.scheduled_time_range = None
         self.title = f"{streamer_name} - {self.quality}"

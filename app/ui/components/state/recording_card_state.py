@@ -5,7 +5,10 @@ from ....models.recording.recording_status_model import CardStateType, Recording
 
 
 class RecordingCardState:
-    ERROR_STATUSES = [RecordingStatus.RECORDING_ERROR, RecordingStatus.LIVE_STATUS_CHECK_ERROR]
+    ERROR_STATUSES = [
+        RecordingStatus.RECORDING_ERROR, RecordingStatus.LIVE_STATUS_CHECK_ERROR,
+        RecordingStatus.KUAISHOU_LOGIN_REQUIRED, RecordingStatus.KUAISHOU_TIMEOUT,
+    ]
 
     @staticmethod
     def get_card_state(recording: Recording) -> CardStateType:
@@ -13,6 +16,8 @@ class RecordingCardState:
             return CardStateType.STOPPED
         if recording.is_recording:
             return CardStateType.RECORDING
+        elif recording.monitor_status and recording.status_info == RecordingStatus.KUAISHOU_COOLDOWN:
+            return CardStateType.MONITORING
         elif recording.status_info in RecordingCardState.ERROR_STATUSES:
             return CardStateType.ERROR
         elif recording.is_checking:
@@ -93,7 +98,17 @@ class RecordingCardState:
             },
         }
 
-        return configs.get(state, {})
+        config = configs.get(state, {})
+        if state == CardStateType.MONITORING and recording.status_info == RecordingStatus.KUAISHOU_COOLDOWN:
+            config["text"] = language_dict["kuaishou_retry_at"].format(time=recording.kuaishou_resume_time)
+            config["tooltip"] = language_dict[recording.status_info].format(time=recording.kuaishou_resume_time)
+            config["width"] = None
+        elif state == CardStateType.ERROR and recording.status_info in (
+            RecordingStatus.KUAISHOU_LOGIN_REQUIRED, RecordingStatus.KUAISHOU_TIMEOUT
+        ):
+            config["text"] = language_dict[recording.status_info]
+            config["width"] = None
+        return config
 
     @staticmethod
     def get_display_title(recording: Recording, language_dict: dict) -> str:

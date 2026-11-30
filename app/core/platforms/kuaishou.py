@@ -1,24 +1,85 @@
 import json
 import re
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 
 import httpx
 from streamget import KwaiLiveStream
-from streamget.requests.async_http import async_req
 from streamget.utils import handle_proxy_addr
 
 MOBILE_HEADERS = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Mobile Safari/537.36"}
+
+
+class KuaishouRateLimitError(ValueError):
+    def __init__(self, retry_after: str | None = None):
+        super().__init__("快手请求过于频繁，请稍后再试")
+        self.delay = None
+        if retry_after:
+            try:
+                if retry_after.strip().isascii() and retry_after.strip().isdigit():
+                    self.delay = int(retry_after)
+                else:
+                    dt = parsedate_to_datetime(retry_after)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    self.delay = max(0, (dt - datetime.now(timezone.utc)).total_seconds())
+            except (ValueError, TypeError, OverflowError):
+                pass
+
+
+class KuaishouLoginError(ValueError):
+    pass
+
+
+def check_access_message(message: str, retry_after: str | None = None):
+    pattern = (
+        r"(?:访问|请求|操作)(?:次数)?(?:过于|太|过)?频繁|(?:访问|请求)频率过高"
+        r"|too many requests|rate limit exceeded"
+    )
+    if re.search(pattern, message, re.IGNORECASE):
+        raise KuaishouRateLimitError(retry_after)
+    if re.search(r"请先登录|请重新登录|登录(?:状态)?(?:已失效|失效|已过期|过期)", message):
+        raise KuaishouLoginError("快手登录状态已失效")
+
+
+def check_error_page(body: str, retry_after: str | None):
+    visible = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", "", body, flags=re.IGNORECASE | re.DOTALL)
+    visible = " ".join(re.sub(r"<[^>]*>", " ", visible).split())
+    if len(visible) < 1000:
+        check_access_message(visible, retry_after)
+
+
+async def request_page(url: str, headers: dict, proxy: str | None, timeout: int) -> httpx.Response:
+    async with httpx.AsyncClient(proxy=handle_proxy_addr(proxy), timeout=timeout, follow_redirects=True) as client:
+        response = await client.get(url, headers=headers)
+    retry_after = response.headers.get("Retry-After")
+    if response.status_code == 429:
+        raise KuaishouRateLimitError(retry_after)
+    if response.status_code == 401:
+        raise KuaishouLoginError("快手要求重新登录")
+    body = response.text.lstrip()
+    if body.startswith("{"):
+        try:
+            data = response.json()
+        except ValueError:
+            data = {}
+        for field in ("error_msg", "errorMessage", "message", "msg"):
+            check_access_message(str(data.get(field, "")), retry_after)
+    elif "window.__INITIAL_STATE__=" not in body and "window.INIT_STATE" not in body:
+        # Only classify an error page. A regular page can contain unrelated titles and UI message templates.
+        check_error_page(body, retry_after)
+    response.raise_for_status()
+    return response
 
 
 async def resolve_kuaishou_profile(url: str, proxy: str | None = None) -> tuple[str, str | None]:
     parts = urlsplit(url)
     if parts.hostname == "v.kuaishou.com":
         try:
-            async with httpx.AsyncClient(proxy=handle_proxy_addr(proxy), timeout=12, follow_redirects=True) as client:
-                async with client.stream("GET", url, headers=MOBILE_HEADERS) as response:
-                    response.raise_for_status()
-                    parts = urlsplit(str(response.url))
+            response = await request_page(url, MOBILE_HEADERS, proxy, 12)
+            parts = urlsplit(str(response.url))
         except httpx.HTTPError as exc:
             raise ValueError("无法打开快手分享链接，请检查网络或重新分享主页") from exc
     elif parts.hostname != "live.kuaishou.com" or not parts.path.startswith("/profile/"):
@@ -52,7 +113,8 @@ class KuaishouLiveStream(KwaiLiveStream):
             and parts.path.rstrip("/") == f"/fw/user/{user_id}"
         ):
             return None
-        html = await async_req(url=profile_url, proxy_addr=self.proxy_addr, headers=MOBILE_HEADERS, timeout=12)
+        response = await request_page(profile_url, MOBILE_HEADERS, self.proxy_addr, 12)
+        html = response.text
         state = re.search(r"<script[^>]*>\s*window\.INIT_STATE\s*=\s*", html)
         if not state:
             return None
@@ -65,6 +127,8 @@ class KuaishouLiveStream(KwaiLiveStream):
         for section in data.values():
             if not isinstance(section, dict):
                 continue
+            if section.get("error_msg"):
+                check_access_message(str(section["error_msg"]), response.headers.get("Retry-After"))
             for feed in section.get("feeds") or []:
                 if feed.get("userEid") != user_id or feed.get("living") is not True:
                     continue
@@ -93,23 +157,20 @@ class KuaishouLiveStream(KwaiLiveStream):
         on_cookies: Callable[[dict[str, str]], Awaitable[None]] | None = None,
     ) -> dict:
         url = url.strip()
-        self.pc_headers = self._get_pc_headers() | {"cookie": self.cookies or "", "referer": url}
-        response = await async_req(
-            url=url, proxy_addr=self.proxy_addr, headers=self.pc_headers, return_cookies=True, include_cookies=True
-        )
-        if isinstance(response, tuple):
-            html, cookies = response
-            if cookies and on_cookies is not None:
-                await on_cookies(cookies)
-        else:
-            html = response
+        headers = self._get_pc_headers() | {"cookie": self.cookies or "", "referer": url}
+        response = await request_page(url, headers, self.proxy_addr, 20)
+        html = response.text
+        if response.cookies and on_cookies is not None:
+            await on_cookies({cookie.name: cookie.value for cookie in response.cookies.jar})
         state = re.search(r"<script>window\.__INITIAL_STATE__=(.*?);\(function\(\)\{var s;", html, re.DOTALL)
         if not state:
+            check_error_page(html, response.headers.get("Retry-After"))
             raise RuntimeError("快手直播页未返回直播数据，请检查登录状态或访问限制")
 
         # The full state contains JavaScript values and generic ban messages; parse only the room data.
         room = re.search(r'(\{"liveStream".*?),"gameInfo', state.group(1), re.DOTALL)
         if not room:
+            check_error_page(html, response.headers.get("Retry-After"))
             raise RuntimeError("快手直播页缺少直播间数据，无法确认开播状态")
         try:
             room_data = json.loads(room.group(1) + "}")
@@ -118,7 +179,9 @@ class KuaishouLiveStream(KwaiLiveStream):
 
         error = room_data.get("errorType")
         if error:
-            raise RuntimeError(f"快手直播间错误：{error.get('title', '')}{error.get('content', '')}")
+            message = f"{error.get('title', '')}{error.get('content', '')}"
+            check_access_message(message, response.headers.get("Retry-After"))
+            raise RuntimeError(f"快手直播间错误：{message}")
 
         author = room_data.get("author") or {}
         result = {

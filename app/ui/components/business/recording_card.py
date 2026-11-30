@@ -245,9 +245,10 @@ class RecordingCardManager:
         return ft.Container(
             content=ft.Text(config["text"], color=config["text_color"], size=12, weight=ft.FontWeight.BOLD),
             bgcolor=config["bgcolor"],
+            tooltip=config.get("tooltip"),
             border_radius=5,
             padding=5,
-            width=60,
+            width=config.get("width", 60),
             height=26,
             alignment=ft.Alignment.CENTER,
         )
@@ -302,6 +303,8 @@ class RecordingCardManager:
             status_label.content.value = status_config["text"]
             status_label.content.color = status_config["text_color"]
         status_label.bgcolor = status_config["bgcolor"]
+        status_label.width = status_config.get("width", 60)
+        status_label.tooltip = status_config.get("tooltip")
 
     async def update_card(self, recording):
         """Update the recording card, filter visibility and status counts."""
@@ -440,8 +443,12 @@ class RecordingCardManager:
             else:
                 if recording.monitor_status:
                     await self.app.record_manager.check_if_live(recording)
-                    if recording.status_info == RecordingStatus.AWAITING_ROOM_STATUS:
-                        await self.app.snack_bar.show_snack_bar(self._["AWAITING_ROOM_STATUS"])
+                    if recording.status_info in (
+                        RecordingStatus.AWAITING_ROOM_STATUS, RecordingStatus.KUAISHOU_COOLDOWN,
+                        RecordingStatus.KUAISHOU_LOGIN_REQUIRED, RecordingStatus.KUAISHOU_TIMEOUT,
+                    ):
+                        message = self._[recording.status_info].format(time=recording.kuaishou_resume_time)
+                        await self.app.snack_bar.show_snack_bar(message)
                     elif recording.is_live:
                         self.app.record_manager.start_update(recording)
                         await self.app.snack_bar.show_snack_bar(self._["pre_record_tip"], bgcolor=ft.Colors.PRIMARY)

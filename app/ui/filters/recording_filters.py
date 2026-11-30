@@ -3,6 +3,9 @@ from ..components.state.recording_card_state import RecordingCardState
 
 
 class RecordingFilters:
+    UNKNOWN_LIVE_STATUSES = (
+        RecordingStatus.NOT_IN_SCHEDULED_CHECK, RecordingStatus.AWAITING_ROOM_STATUS, RecordingStatus.KUAISHOU_COOLDOWN,
+    )
     @staticmethod
     def _is_error_status(recording) -> bool:
         return not recording.paused_today and recording.status_info in RecordingCardState.ERROR_STATUSES
@@ -15,8 +18,7 @@ class RecordingFilters:
             and recording.monitor_status
             and not recording.is_recording
             and recording.status_info not in RecordingCardState.ERROR_STATUSES
-            and recording.status_info
-            not in (RecordingStatus.NOT_IN_SCHEDULED_CHECK, RecordingStatus.AWAITING_ROOM_STATUS)
+            and recording.status_info not in RecordingFilters.UNKNOWN_LIVE_STATUSES
         )
 
     @staticmethod
@@ -26,8 +28,7 @@ class RecordingFilters:
             and not recording.paused_today
             and recording.monitor_status
             and recording.status_info not in RecordingCardState.ERROR_STATUSES
-            and recording.status_info
-            not in (RecordingStatus.NOT_IN_SCHEDULED_CHECK, RecordingStatus.AWAITING_ROOM_STATUS)
+            and recording.status_info not in RecordingFilters.UNKNOWN_LIVE_STATUSES
         )
 
     @staticmethod

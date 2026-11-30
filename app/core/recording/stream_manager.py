@@ -5,6 +5,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime
+from functools import partial
 from typing import TypeVar
 
 from ...messages import desktop_notify, message_pusher
@@ -427,7 +428,7 @@ class LiveStreamRecorder:
 
     async def fetch_stream(self) -> StreamData | None:
         logger.info(f"Live URL: {self.live_url}")
-        total_attempts = self._get_status_check_attempts()
+        total_attempts = 1 if self.platform_key == "kuaishou" else self._get_status_check_attempts()
         last_stream_info = None
 
         for attempt in range(total_attempts):
@@ -462,6 +463,7 @@ class LiveStreamRecorder:
                     self.live_url,
                     on_cookies=self.services.merge_kuaishou_cookies,
                     profile_url=self.recording.kuaishou_profile_url,
+                    room_query=partial(self.services.recording_manager.kuaishou_monitor.fetch, self.recording),
                 )
             else:
                 stream_info = await handler.get_stream_info(self.live_url)

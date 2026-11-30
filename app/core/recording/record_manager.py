@@ -13,6 +13,7 @@ from ...utils.logger import logger
 from ..platforms.douyin import DouyinLiveStream
 from ..platforms.platform_handlers import get_platform_info
 from ..runtime.process_manager import BackgroundService
+from .kuaishou_monitor import KuaishouMonitor
 from .stream_manager import LiveStreamRecorder
 
 
@@ -35,6 +36,7 @@ class RecordingManager:
         self.refresh_recording_duplicates()
         max_concurrent = int(self.settings.user_config.get("platform_max_concurrent_requests", 3))
         self.platform_semaphores = defaultdict(lambda: asyncio.Semaphore(max_concurrent))
+        self.kuaishou_monitor = KuaishouMonitor(self)
         self.identity_semaphore = asyncio.Semaphore(1)
         self.identity_requests = {}
         self.identity_retry_after = {}
@@ -519,6 +521,10 @@ class RecordingManager:
             recording_url = recording.url
             query_live_url = recording.live_url or recording_url
             platform, platform_key = get_platform_info(query_live_url)
+            if platform_key == "kuaishou" and asyncio.get_running_loop().time() < self.kuaishou_monitor.retry_at:
+                recording.kuaishou_resume_time = self.kuaishou_monitor.resume_time
+                recording.status_info = RecordingStatus.KUAISHOU_COOLDOWN
+                return
 
             if platform_key == "kuaishou" and not recording.platform_user_id:
                 recording.platform_user_id = await self._resolve_platform_user_id(
@@ -553,11 +559,23 @@ class RecordingManager:
                 "video_bitrate": recording.video_bitrate,
             }
 
-            semaphore = self.platform_semaphores[platform_key]
             recorder = LiveStreamRecorder(self.services, recording, recording_info)
-            async with semaphore:
+            if platform_key == "kuaishou":
                 stream_info = await recorder.fetch_stream()
-                logger.info(f"Stream Data: {stream_info}")
+                if recording not in self.recordings or recording.url != recording_url or recording.paused_today:
+                    return
+                if not recording.monitor_status:
+                    recording.status_info = RecordingStatus.STOPPED_MONITORING
+                    return
+                if recording.scheduled_recording and not any(
+                    utils.is_current_time_within_range(slot) for slot in recording.scheduled_time_range or []
+                ):
+                    recording.status_info = RecordingStatus.NOT_IN_SCHEDULED_CHECK
+                    return
+            else:
+                async with self.platform_semaphores[platform_key]:
+                    stream_info = await recorder.fetch_stream()
+                    logger.info(f"Stream Data: {stream_info}")
             if platform_key == "douyin" and not recording.platform_user_id:
                 user_id = (stream_info.extra or {}).get("platform_user_id") if stream_info else None
                 if user_id and recording.url == recording_url:
@@ -571,6 +589,17 @@ class RecordingManager:
             room_status = (
                 (stream_info.extra or {}).get("room_status") if platform_key == "kuaishou" and stream_info else None
             )
+            if room_status == "cooldown":
+                recording.kuaishou_resume_time = self.kuaishou_monitor.resume_time
+                recording.status_info = RecordingStatus.KUAISHOU_COOLDOWN
+                return
+            if room_status in ("login_required", "timeout", "skipped"):
+                recording.status_info = {
+                    "login_required": RecordingStatus.KUAISHOU_LOGIN_REQUIRED,
+                    "timeout": RecordingStatus.KUAISHOU_TIMEOUT,
+                    "skipped": RecordingStatus.MONITORING,
+                }[room_status]
+                return
             if room_status == "pending":
                 recording.status_info = (
                     RecordingStatus.AWAITING_ROOM_STATUS
