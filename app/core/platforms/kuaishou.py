@@ -1,13 +1,18 @@
 import json
 import re
 from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from time import monotonic
 from urllib.parse import urlsplit
 
 import httpx
 from streamget import KwaiLiveStream
 from streamget.utils import handle_proxy_addr
+
+from ...utils.logger import logger
+from .errors import account_error_status
 
 MOBILE_HEADERS = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Mobile Safari/537.36"}
 
@@ -15,6 +20,9 @@ MOBILE_HEADERS = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537
 class KuaishouRateLimitError(ValueError):
     def __init__(self, retry_after: str | None = None):
         super().__init__("快手请求过于频繁，请稍后再试")
+        self.anchor = "待解析"
+        self.stage = "未知"
+        self.reason = "平台提示请求频繁"
         self.delay = None
         if retry_after:
             try:
@@ -27,6 +35,10 @@ class KuaishouRateLimitError(ValueError):
                     self.delay = max(0, (dt - datetime.now(timezone.utc)).total_seconds())
             except (ValueError, TypeError, OverflowError):
                 pass
+
+
+class KuaishouPageError(ValueError):
+    pass
 
 
 class KuaishouLoginError(ValueError):
@@ -51,40 +63,95 @@ def check_error_page(body: str, retry_after: str | None):
         check_access_message(visible, retry_after)
 
 
-async def request_page(url: str, headers: dict, proxy: str | None, timeout: int) -> httpx.Response:
-    async with httpx.AsyncClient(proxy=handle_proxy_addr(proxy), timeout=timeout, follow_redirects=True) as client:
-        response = await client.get(url, headers=headers)
-    retry_after = response.headers.get("Retry-After")
-    if response.status_code == 429:
-        raise KuaishouRateLimitError(retry_after)
-    if response.status_code == 401:
-        raise KuaishouLoginError("快手要求重新登录")
-    body = response.text.lstrip()
-    if body.startswith("{"):
-        try:
-            data = response.json()
-        except ValueError:
-            data = {}
-        for field in ("error_msg", "errorMessage", "message", "msg"):
-            check_access_message(str(data.get(field, "")), retry_after)
-    elif "window.__INITIAL_STATE__=" not in body and "window.INIT_STATE" not in body:
-        # Only classify an error page. A regular page can contain unrelated titles and UI message templates.
-        check_error_page(body, retry_after)
-    response.raise_for_status()
-    return response
+@asynccontextmanager
+async def request_page(url: str, headers: dict, proxy: str | None, timeout: int, stage: str, next_step: str):
+    started = monotonic()
+    match = re.fullmatch(r"/(?:u|profile|fw/user)/([\w-]+)/?", urlsplit(url).path)
+    anchor = match[1] if match else "待解析"
+    response = None
+
+    def report(level, result, action=""):
+        logger.opt(depth=1).log(
+            level,
+            "[快手] 主播={} 阶段={} HTTP={} 耗时={}ms {}{}{}",
+            anchor,
+            stage,
+            response.status_code if response is not None else "无响应",
+            round((monotonic() - started) * 1000),
+            result,
+            f" 下一步={action}" if action else "",
+            f" 响应正文={response.text}" if response is not None and level in ("WARNING", "ERROR") else "",
+        )
+
+    logger.debug("[快手] 主播={} 阶段={} 请求={} 代理={} 请求头={}", anchor, stage, url, proxy, headers)
+    try:
+        async with httpx.AsyncClient(proxy=handle_proxy_addr(proxy), timeout=timeout, follow_redirects=True) as client:
+            response = await client.get(url, headers=headers)
+        for hop in (*response.history, response):
+            logger.debug(
+                "[快手] 主播={} 阶段={} 请求={} HTTP={} 请求头={} 响应头={}",
+                anchor,
+                stage,
+                hop.url,
+                hop.status_code,
+                hop.request.headers.multi_items(),
+                hop.headers.multi_items(),
+            )
+        retry_after = response.headers.get("Retry-After")
+        if response.status_code == 429:
+            raise KuaishouRateLimitError(retry_after)
+        if response.status_code == 401:
+            raise KuaishouLoginError("快手要求重新登录")
+        body = response.text.lstrip()
+        if body.startswith("{"):
+            try:
+                data = response.json()
+            except ValueError:
+                data = {}
+            for field in ("error_msg", "errorMessage", "message", "msg"):
+                check_access_message(str(data.get(field, "")), retry_after)
+        elif "window.__INITIAL_STATE__=" not in body and "window.INIT_STATE" not in body:
+            # Only classify an error page. A regular page can contain unrelated titles and UI message templates.
+            check_error_page(body, retry_after)
+        response.raise_for_status()
+        yield response, report
+    except KuaishouRateLimitError as exc:
+        exc.anchor = anchor
+        exc.stage = stage
+        exc.reason = "HTTP 429" if response.status_code == 429 else "平台提示请求频繁"
+        report("WARNING", f"原因={exc.reason} 异常={type(exc).__name__}", "限频冷却")
+        raise
+    except Exception as exc:
+        cause = exc.__cause__ or exc
+        reason = str(exc) or type(exc).__name__
+        if exc.__cause__:
+            reason = f"{reason} ({cause})"
+        report("WARNING" if stage == "手机主页" else "ERROR", f"原因={reason} 异常={type(cause).__name__}", next_step)
+        if isinstance(exc, (httpx.HTTPError, KuaishouLoginError, KuaishouPageError)):
+            raise
+        raise KuaishouPageError("快手请求或解析失败") from exc
 
 
 async def resolve_kuaishou_profile(url: str, proxy: str | None = None) -> tuple[str, str | None]:
     parts = urlsplit(url)
     if parts.hostname == "v.kuaishou.com":
         try:
-            response = await request_page(url, MOBILE_HEADERS, proxy, 12)
-            parts = urlsplit(str(response.url))
+            async with request_page(url, MOBILE_HEADERS, proxy, 12, "分享短链", "检查网络或重新分享主页") as (
+                response,
+                report,
+            ):
+                room, profile = _profile_urls(urlsplit(str(response.url)))
+                report("DEBUG", f"已定位主播={urlsplit(room).path.rsplit('/', 1)[-1]}")
+                return room, profile
         except httpx.HTTPError as exc:
-            raise ValueError("无法打开快手分享链接，请检查网络或重新分享主页") from exc
-    elif parts.hostname != "live.kuaishou.com" or not parts.path.startswith("/profile/"):
+            raise KuaishouPageError("无法打开快手分享链接，请检查网络或重新分享主页") from exc
+    if parts.hostname != "live.kuaishou.com" or not parts.path.startswith("/profile/"):
         return url, None
 
+    return _profile_urls(parts)
+
+
+def _profile_urls(parts):
     if parts.hostname == "live.kuaishou.com":
         match = re.fullmatch(r"/(?:profile|u)/([\w-]+)/?", parts.path)
         mobile_profile = None
@@ -98,7 +165,7 @@ async def resolve_kuaishou_profile(url: str, proxy: str | None = None) -> tuple[
     else:
         match = None
     if not match:
-        raise ValueError("快手分享链接未指向主播主页或直播间，请重新复制个人主页链接")
+        raise KuaishouPageError("快手分享链接未指向主播主页或直播间，请重新复制个人主页链接")
     return f"https://live.kuaishou.com/u/{match[1]}", mobile_profile
 
 
@@ -112,43 +179,59 @@ class KuaishouLiveStream(KwaiLiveStream):
             and parts.hostname.endswith((".chenzhongtech.com", ".kuaishou.com"))
             and parts.path.rstrip("/") == f"/fw/user/{user_id}"
         ):
+            logger.warning(
+                "[快手] 主播={} 阶段=手机主页 原因=主页地址与直播间不匹配 地址={} 下一步=尝试电脑直播间",
+                user_id,
+                profile_url,
+            )
             return None
-        response = await request_page(profile_url, MOBILE_HEADERS, self.proxy_addr, 12)
-        html = response.text
-        state = re.search(r"<script[^>]*>\s*window\.INIT_STATE\s*=\s*", html)
-        if not state:
-            return None
-        try:
-            data, _ = json.JSONDecoder().raw_decode(html, state.end())
-        except ValueError:
-            return None
-        if not isinstance(data, dict):
-            return None
-        for section in data.values():
-            if not isinstance(section, dict):
-                continue
-            if section.get("error_msg"):
-                check_access_message(str(section["error_msg"]), response.headers.get("Retry-After"))
-            for feed in section.get("feeds") or []:
-                if feed.get("userEid") != user_id or feed.get("living") is not True:
+        async with request_page(profile_url, MOBILE_HEADERS, self.proxy_addr, 12, "手机主页", "尝试电脑直播间") as (
+            response,
+            report,
+        ):
+            html = response.text
+            state = re.search(r"<script[^>]*>\s*window\.INIT_STATE\s*=\s*", html)
+            if not state:
+                report("WARNING", "缺少主页状态数据", "尝试电脑直播间")
+                return None
+            try:
+                data, _ = json.JSONDecoder().raw_decode(html, state.end())
+            except ValueError as exc:
+                report("WARNING", f"主页 JSON 解析失败 异常={type(exc).__name__} 原因={exc}", "尝试电脑直播间")
+                return None
+            if not isinstance(data, dict):
+                report("WARNING", "主页状态数据格式异常", "尝试电脑直播间")
+                return None
+            for section in data.values():
+                if not isinstance(section, dict):
                     continue
-                name = (feed.get("user") or {}).get("user_name")
-                flv_urls = [item for item in feed.get("playUrls") or [] if item.get("url")]
-                hls_urls = [
-                    group["urls"][0]
-                    for group in sorted(feed.get("multiResolutionHlsPlayUrls") or [], key=lambda g: g.get("level", 0))
-                    if group.get("urls") and group["urls"][0].get("url")
-                ]
-                if not hls_urls and feed.get("hlsPlayUrl"):
-                    hls_urls = [{"url": feed["hlsPlayUrl"]}]
-                if name and (flv_urls or hls_urls):
-                    result = {"type": 2, "is_live": True, "live_url": room_url, "anchor_name": name}
-                    if flv_urls:
-                        result["flv_url_list"] = flv_urls
-                    if hls_urls:
-                        result["m3u8_url_list"] = hls_urls
-                    return result
-        return None
+                if section.get("error_msg"):
+                    check_access_message(str(section["error_msg"]), response.headers.get("Retry-After"))
+                for feed in section.get("feeds") or []:
+                    if feed.get("userEid") != user_id or feed.get("living") is not True:
+                        continue
+                    name = (feed.get("user") or {}).get("user_name")
+                    flv_urls = [item for item in feed.get("playUrls") or [] if item.get("url")]
+                    hls_urls = [
+                        group["urls"][0]
+                        for group in sorted(
+                            feed.get("multiResolutionHlsPlayUrls") or [], key=lambda g: g.get("level", 0)
+                        )
+                        if group.get("urls") and group["urls"][0].get("url")
+                    ]
+                    if not hls_urls and feed.get("hlsPlayUrl"):
+                        hls_urls = [{"url": feed["hlsPlayUrl"]}]
+                    if name and (flv_urls or hls_urls):
+                        result = {"type": 2, "is_live": True, "live_url": room_url, "anchor_name": name}
+                        if flv_urls:
+                            result["flv_url_list"] = flv_urls
+                        if hls_urls:
+                            result["m3u8_url_list"] = hls_urls
+                        report("DEBUG", f"结果=直播中 直播数据={result}")
+                        return result
+                    report("WARNING", "缺少主播信息" if not name else "直播中但缺少可用播放地址", "尝试电脑直播间")
+            report("DEBUG", "主页未确认可录制直播", "尝试电脑直播间")
+            return None
 
     async def fetch_web_stream_data(
         self,
@@ -158,59 +241,69 @@ class KuaishouLiveStream(KwaiLiveStream):
     ) -> dict:
         url = url.strip()
         headers = self._get_pc_headers() | {"cookie": self.cookies or "", "referer": url}
-        response = await request_page(url, headers, self.proxy_addr, 20)
-        html = response.text
-        if response.cookies and on_cookies is not None:
-            await on_cookies({cookie.name: cookie.value for cookie in response.cookies.jar})
-        state = re.search(r"<script>window\.__INITIAL_STATE__=(.*?);\(function\(\)\{var s;", html, re.DOTALL)
-        if not state:
-            check_error_page(html, response.headers.get("Retry-After"))
-            raise RuntimeError("快手直播页未返回直播数据，请检查登录状态或访问限制")
+        async with request_page(url, headers, self.proxy_addr, 20, "电脑直播间", "等待下一轮检测") as (
+            response,
+            report,
+        ):
+            html = response.text
+            if response.cookies and on_cookies is not None:
+                await on_cookies({cookie.name: cookie.value for cookie in response.cookies.jar})
+            state = re.search(r"<script>window\.__INITIAL_STATE__=(.*?);\(function\(\)\{var s;", html, re.DOTALL)
+            if not state:
+                check_error_page(html, response.headers.get("Retry-After"))
+                raise KuaishouPageError("快手直播页未返回直播数据，请检查登录状态或访问限制")
 
-        # The full state contains JavaScript values and generic ban messages; parse only the room data.
-        room = re.search(r'(\{"liveStream".*?),"gameInfo', state.group(1), re.DOTALL)
-        if not room:
-            check_error_page(html, response.headers.get("Retry-After"))
-            raise RuntimeError("快手直播页缺少直播间数据，无法确认开播状态")
-        try:
-            room_data = json.loads(room.group(1) + "}")
-        except json.JSONDecodeError as exc:
-            raise RuntimeError("快手直播间数据解析失败") from exc
+            # The full state contains JavaScript values and generic ban messages; parse only the room data.
+            room = re.search(r'(\{"liveStream".*?),"gameInfo', state.group(1), re.DOTALL)
+            if not room:
+                check_error_page(html, response.headers.get("Retry-After"))
+                raise KuaishouPageError("快手直播页缺少直播间数据，无法确认开播状态")
+            try:
+                room_data = json.loads(room.group(1) + "}")
+            except json.JSONDecodeError as exc:
+                raise KuaishouPageError("快手直播间数据解析失败") from exc
 
-        error = room_data.get("errorType")
-        if error:
-            message = f"{error.get('title', '')}{error.get('content', '')}"
-            check_access_message(message, response.headers.get("Retry-After"))
-            raise RuntimeError(f"快手直播间错误：{message}")
+            error = room_data.get("errorType")
+            if error:
+                message = f"{error.get('title', '')}{error.get('content', '')}"
+                check_access_message(message, response.headers.get("Retry-After"))
+                account_status = account_error_status(message)
+                if account_status:
+                    report("WARNING", f"账号状态={account_status} 原因={message}")
+                    return {"account_status": account_status}
+                raise KuaishouPageError(f"快手直播间错误：{message}")
 
-        author = room_data.get("author") or {}
-        result = {
-            "type": 2,
-            "is_live": False,
-            "live_url": url,
-            "anchor_name": author.get("name", ""),
-        }
-        live_stream = room_data.get("liveStream") or {}
-        play_urls = live_stream.get("playUrls")
-        if play_urls:
-            if "h264" in play_urls:
-                adaptation_set = play_urls["h264"].get("adaptationSet") or {}
-            else:
-                adaptation_set = play_urls[0].get("adaptationSet") or {}
-            representations = [item for item in adaptation_set.get("representation") or [] if item.get("url")]
-            if representations:
-                if not result["anchor_name"]:
-                    raise RuntimeError("快手直播页缺少主播信息，请检查登录状态或访问限制")
-                result.update({"flv_url_list": representations, "is_live": True})
+            author = room_data.get("author") or {}
+            result = {
+                "type": 2,
+                "is_live": False,
+                "live_url": url,
+                "anchor_name": author.get("name", ""),
+            }
+            live_stream = room_data.get("liveStream") or {}
+            play_urls = live_stream.get("playUrls")
+            if play_urls:
+                if "h264" in play_urls:
+                    adaptation_set = play_urls["h264"].get("adaptationSet") or {}
+                else:
+                    adaptation_set = play_urls[0].get("adaptationSet") or {}
+                representations = [item for item in adaptation_set.get("representation") or [] if item.get("url")]
+                if representations:
+                    if not result["anchor_name"]:
+                        raise KuaishouPageError("快手直播页缺少主播信息，请检查登录状态或访问限制")
+                    result.update({"flv_url_list": representations, "is_live": True})
+                    report("DEBUG", f"结果=直播中 直播数据={result}")
+                    return result
+
+            # The page can report living=False even while it supplies a live stream.
+            if author.get("living") is False or re.search(r">\s*主播尚未开播，可以观看其他直播\s*<", html):
+                report("DEBUG", "结果=未开播")
+                result["room_status"] = "offline"
                 return result
-
-        # The page can report living=False even while it supplies a live stream.
-        if author.get("living") is False or re.search(r">\s*主播尚未开播，可以观看其他直播\s*<", html):
-            result["room_status"] = "offline"
-            return result
-        if "author" in room_data and not author and not live_stream:
-            result["room_status"] = "pending"
-            return result
-        if not result["anchor_name"]:
-            raise RuntimeError("快手直播页缺少主播信息，请检查登录状态或访问限制")
-        raise RuntimeError("快手直播间未返回可用直播流，无法确认开播状态")
+            if "author" in room_data and not author and not live_stream:
+                report("DEBUG", "结果=状态待确认")
+                result["room_status"] = "pending"
+                return result
+            if not result["anchor_name"]:
+                raise KuaishouPageError("快手直播页缺少主播信息，请检查登录状态或访问限制")
+            raise KuaishouPageError("快手直播间未返回可用直播流，无法确认开播状态")

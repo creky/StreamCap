@@ -620,7 +620,8 @@ class RecordingManager:
                     self.services.broadcast_card_update(recording)
                     self.services.broadcast_pubsub("update", recording)
                     return
-                logger.error(f"Fetch stream data failed: {recording.url}")
+                if platform_key != "kuaishou":
+                    logger.error(f"Fetch stream data failed: {recording.url}")
                 recording.is_checking = False
                 recording.status_info = RecordingStatus.LIVE_STATUS_CHECK_ERROR
                 if recording.monitor_status:

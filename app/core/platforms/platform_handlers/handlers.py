@@ -9,7 +9,7 @@ from streamget.platforms.douyin.live_stream import DouyinIdentityError
 from ....utils.logger import logger
 from ..douyin import DouyinLiveStream
 from ..errors import trace_error_decorator
-from ..kuaishou import KuaishouLiveStream, KuaishouLoginError, resolve_kuaishou_profile
+from ..kuaishou import KuaishouLiveStream, KuaishouLoginError, KuaishouPageError, resolve_kuaishou_profile
 from .base import PlatformHandler, StreamData
 
 
@@ -128,13 +128,14 @@ class KuaishouHandler(PlatformHandler):
     ) -> StreamData:
         if not self.live_stream:
             self.live_stream = KuaishouLiveStream(proxy_addr=self.proxy, cookies=self.cookies)
+
         async def load(profile):
             room_url, resolved = await resolve_kuaishou_profile(live_url, self.proxy)
             profile = resolved or profile
             if profile:
                 try:
                     data = await self.live_stream.fetch_profile_stream(profile, room_url)
-                except (httpx.HTTPError, KuaishouLoginError):
+                except (httpx.HTTPError, KuaishouLoginError, KuaishouPageError):
                     data = None
                 if data:
                     return data
@@ -146,8 +147,12 @@ class KuaishouHandler(PlatformHandler):
             json_data = {"room_status": "login_required"}
         except httpx.TimeoutException:
             json_data = {"room_status": "timeout"}
-        except httpx.HTTPError as exc:
-            raise RuntimeError(f"快手网页请求失败：{type(exc).__name__}") from exc
+        except (httpx.HTTPError, KuaishouPageError):
+            return []
+        if json_data.get("account_status"):
+            return StreamData(
+                platform=self.platform, is_live=False, extra={"account_status": json_data["account_status"]}
+            )
         if not json_data.get("anchor_name"):
             return StreamData(
                 platform="快手直播",
@@ -156,9 +161,18 @@ class KuaishouHandler(PlatformHandler):
                 is_live=False,
                 extra={"room_status": json_data["room_status"]},
             )
-        stream = await self.live_stream.fetch_stream_url(json_data, self.record_quality)
+        try:
+            stream = await self.live_stream.fetch_stream_url(json_data, self.record_quality)
+        except Exception as exc:
+            logger.error(
+                "[快手] 主播={} 阶段=选择播放地址 清晰度={} 异常={} 原因={} 直播数据={}",
+                live_url, self.record_quality, type(exc).__name__, exc, json_data,
+            )
+            return []
         if not stream.record_url and stream.m3u8_url:
             stream.record_url = stream.m3u8_url
+        if stream.is_live:
+            logger.debug("[快手] 主播={} 清晰度={} 录制地址={}", live_url, self.record_quality, stream.record_url)
         return stream
 
 

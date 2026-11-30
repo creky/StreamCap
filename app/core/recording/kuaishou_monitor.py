@@ -70,7 +70,16 @@ class KuaishouMonitor:
             self.manager.services.broadcast_snack(
                 self.manager._["KUAISHOU_COOLDOWN"].format(time=self.resume_time), duration=4000
             )
-        logger.warning("Kuaishou checks paused for {} seconds", round(delay))
+        logger.warning(
+            "[快手] 主播={} 阶段={} {} 原因={} 冷却={}秒 依据={} 下次探测={}",
+            error.anchor,
+            error.stage,
+            "进入冷却" if first else "延长冷却",
+            error.reason,
+            round(delay),
+            "本地退避" if error.delay is None else "Retry-After",
+            self.resume_time,
+        )
 
     def resume_checks(self):
         self.wakeup = None
@@ -89,14 +98,23 @@ class KuaishouMonitor:
             if self.backoff and self.lock.locked():
                 raise KuaishouCooldownError(self.manager._["kuaishou_probe_in_progress"])
             async with self.lock if self.backoff else nullcontext():
+                probing = bool(self.backoff)
+                if probing:
+                    logger.info("[快手] 冷却到期，开始分享短链探测")
                 try:
                     room = await resolve_kuaishou_profile(url, proxy)
                 except KuaishouRateLimitError as exc:
                     self.mark_limited(exc)
                     message = self.manager._["KUAISHOU_COOLDOWN"].format(time=self.resume_time)
                     raise KuaishouCooldownError(message) from exc
+                except Exception as exc:
+                    if probing:
+                        logger.warning("[快手] 分享短链探测失败 异常={} 下一步=等待下次探测", type(exc).__name__)
+                    raise
                 if asyncio.get_running_loop().time() >= self.retry_at:
                     self.backoff = 0
+                    if probing:
+                        logger.info("[快手] 分享短链探测成功，恢复错峰检测")
                 return room
 
     async def fetch(self, recording, load: Callable[[str | None], Awaitable[dict]]) -> dict:
@@ -134,11 +152,21 @@ class KuaishouMonitor:
                 # One mobile share page can supply streams for every quality and every card for this anchor.
                 profile = next((rec.kuaishou_profile_url for rec in matches if rec.kuaishou_profile_url), None)
                 self.last_start = loop.time()
+                probing = bool(self.backoff)
+                if probing:
+                    logger.info("[快手] 主播={} 冷却到期，开始直播间探测", key)
                 try:
                     data = await load(profile)
                 except KuaishouRateLimitError as exc:
                     self.mark_limited(exc)
                     return {"room_status": "cooldown"}
+                except Exception as exc:
+                    if probing:
+                        logger.warning("[快手] 主播={} 探测失败 异常={} 下一步=按正常间隔检测", key, type(exc).__name__)
+                    raise
+                else:
+                    if probing:
+                        logger.info("[快手] 主播={} 探测完成，恢复错峰检测", key)
                 finally:
                     # After a probe, ordinary room-specific errors must also go back through normal pacing.
                     if loop.time() >= self.retry_at:
