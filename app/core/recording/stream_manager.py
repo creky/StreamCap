@@ -459,7 +459,9 @@ class LiveStreamRecorder:
 
             if isinstance(handler, platform_handlers.KuaishouHandler):
                 stream_info = await handler.get_stream_info(
-                    self.live_url, on_cookies=self.services.merge_kuaishou_cookies
+                    self.live_url,
+                    on_cookies=self.services.merge_kuaishou_cookies,
+                    profile_url=self.recording.kuaishou_profile_url,
                 )
             else:
                 stream_info = await handler.get_stream_info(self.live_url)

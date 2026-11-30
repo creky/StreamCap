@@ -1,11 +1,25 @@
 import flet as ft
 
+from ....core.platforms.kuaishou import resolve_kuaishou_profile
 from ....core.platforms.platform_handlers import get_platform_info
 from ....models.media.audio_format_model import AudioFormat
 from ....models.media.video_format_model import VideoFormat
 from ....models.media.video_quality_model import VideoQuality
 from ....utils import utils
 from ....utils.logger import logger
+
+
+def parse_batch_recording_line(line: str) -> tuple[str, str, str]:
+    qualities = {"0": "OD", "1": "UHD", "2": "HD", "3": "SD", "4": "LD"}
+    fields = [part.strip() for part in line.replace("，", ",").split(",")]
+    quality = "OD"
+    if len(fields) > 1 and fields[0] in qualities:
+        quality = qualities[fields.pop(0)]
+    if len(fields) == 2:
+        url = utils.extract_url(fields[0])
+        if url and url == fields[0].replace(r"\://", "://") and not utils.extract_url(fields[1]):
+            return url, quality, fields[1]
+    return utils.extract_url(line), quality, ""
 
 
 class RecordingDialog:
@@ -37,15 +51,24 @@ class RecordingDialog:
         only_notify_no_record = config.get_value("only_notify_no_record", default=False)
         flv_use_direct_download = config.get_value("flv_use_direct_download", default=False)
         submitting = False
+        previous_url_value = initial_values.get("url") or ""
 
-        async def on_url_change(_):
-            """Enable or disable the submit button based on whether the URL field is filled."""
-            if submitting:
+        async def on_url_change(e):
+            nonlocal previous_url_value
+            if submitting or not dialog.open:
                 return
-            url_value = url_field.value.strip() if url_field.value else ""
-            batch_value = batch_input.value.strip() if batch_input.value else ""
-            is_active = utils.is_valid_url(url_value) or utils.contains_url(batch_value)
-            dialog.actions[1].disabled = not is_active
+            if tabs.selected_index == 0:
+                value = url_field.value or ""
+                url = utils.extract_url(value)
+                if e.control is url_field:
+                    # Leave a single typed character in place while the user is still composing a URL.
+                    typing = len(value) == len(previous_url_value) + 1 and value.startswith(previous_url_value)
+                    if url and url != value and not typing:
+                        url_field.value = url
+                    previous_url_value = url_field.value or ""
+            else:
+                url = utils.extract_url(batch_input.value or "")
+            dialog.actions[1].disabled = not url
             self.page.update()
 
         async def update_format_options(e):
@@ -332,6 +355,7 @@ class RecordingDialog:
 
         tabs = ft.Tabs(
             selected_index=0,
+            on_change=on_url_change,
             animation_duration=300,
             content=ft.Column(
                 [
@@ -380,6 +404,23 @@ class RecordingDialog:
             logger.warning(f"This platform does not support recording: {url}")
             await self.app.snack_bar.show_snack_bar(self._["platform_not_supported_tip"], duration=3000)
 
+        async def prepare_recording_url(url):
+            url = url.strip()
+            if url.startswith(("https://v.kuaishou.com/", "https://live.kuaishou.com/profile/")):
+                proxy = None
+                if self.app.settings.user_config.get("enable_proxy"):
+                    proxy = self.app.proxy_manager.get_status_check_proxy()
+                try:
+                    return await resolve_kuaishou_profile(url, proxy)
+                except ValueError as exc:
+                    await self.app.snack_bar.show_snack_bar(str(exc), duration=4000)
+                    return None
+            if not get_platform_info(url)[0]:
+                await not_supported(url)
+                return None
+            profile_url = initial_values.get("kuaishou_profile_url") if url == initial_values.get("url") else None
+            return url, profile_url
+
         async def submit_recordings_info(event, recordings_info):
             # Close the dialog first so the UI responds immediately,
             # then continue with the async save/update work.
@@ -414,17 +455,19 @@ class RecordingDialog:
 
                 display_title = title
                 rec_id = self.recording.rec_id if self.recording else None
-                live_url = url_field.value.strip()
-                platform, platform_key = get_platform_info(live_url)
-                if not platform:
-                    await not_supported(url_field.value)
-                    await close_dialog(e)
+                url = utils.extract_url(url_field.value or "")
+                if not url:
                     return
+                prepared = await prepare_recording_url(url)
+                if not prepared or not dialog.open:
+                    return
+                live_url, profile_url = prepared
 
                 recordings_info = [
                     {
                         "rec_id": rec_id,
                         "url": live_url,
+                        "kuaishou_profile_url": profile_url,
                         "streamer_name": anchor_name,
                         "record_format": record_format_field.value,
                         "quality": quality_dropdown.value,
@@ -451,29 +494,17 @@ class RecordingDialog:
             elif tabs.selected_index == 1:  # Batch entry
                 lines = batch_input.value.splitlines()
                 recordings_info = []
-                streamer_name = ""
-                quality = "OD"
-                quality_dict = {"0": "OD", "1": "UHD", "2": "HD", "3": "SD", "4": "LD"}
                 for line in lines:
-                    if "http" not in line:
+                    url, quality, streamer_name = parse_batch_recording_line(line)
+                    if not url:
                         continue
-                    res = [i for i in line.strip().replace("，", ",").split(",") if i]
-                    if len(res) == 3:
-                        quality, url, streamer_name = res
-                    elif len(res) == 2:
-                        if res[1].startswith("http"):
-                            quality, url = res
-                        else:
-                            url, streamer_name = res
-                    else:
-                        url = res[0]
-
-                    platform, platform_key = get_platform_info(url)
-                    if not platform:
-                        await not_supported(url)
+                    prepared = await prepare_recording_url(url)
+                    if not dialog.open:
+                        return
+                    if not prepared:
                         continue
+                    url, profile_url = prepared
 
-                    quality = quality_dict.get(quality, "OD")
                     title = f"{streamer_name} - {self._[quality]}"
                     display_title = title
                     if not streamer_name:
@@ -482,15 +513,17 @@ class RecordingDialog:
 
                     recording_info = {
                         "url": url.strip(),
+                        "kuaishou_profile_url": profile_url,
                         "streamer_name": streamer_name,
                         "quality": quality,
-                        "quality_info": self._[VideoQuality.OD],
+                        "quality_info": self._[quality],
                         "title": title,
                         "display_title": display_title,
                     }
                     recordings_info.append(recording_info)
 
-                await submit_recordings_info(e, recordings_info)
+                if recordings_info:
+                    await submit_recordings_info(e, recordings_info)
 
         async def on_confirm(e):
             nonlocal submitting

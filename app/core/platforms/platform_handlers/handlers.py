@@ -8,7 +8,7 @@ from streamget.platforms.douyin.live_stream import DouyinIdentityError
 from ....utils.logger import logger
 from ..douyin import DouyinLiveStream
 from ..errors import trace_error_decorator
-from ..kuaishou import KuaishouLiveStream
+from ..kuaishou import KuaishouLiveStream, resolve_kuaishou_profile
 from .base import PlatformHandler, StreamData
 
 
@@ -119,11 +119,18 @@ class KuaishouHandler(PlatformHandler):
 
     @trace_error_decorator
     async def get_stream_info(
-        self, live_url: str, on_cookies: Callable[[dict[str, str]], Awaitable[None]] | None = None
+        self,
+        live_url: str,
+        on_cookies: Callable[[dict[str, str]], Awaitable[None]] | None = None,
+        profile_url: str | None = None,
     ) -> StreamData:
         if not self.live_stream:
             self.live_stream = KuaishouLiveStream(proxy_addr=self.proxy, cookies=self.cookies)
-        json_data = await self.live_stream.fetch_web_stream_data(url=live_url, on_cookies=on_cookies)
+        live_url, resolved_profile = await resolve_kuaishou_profile(live_url, self.proxy)
+        profile_url = resolved_profile or profile_url
+        json_data = await self.live_stream.fetch_profile_stream(profile_url, live_url) if profile_url else None
+        if not json_data:
+            json_data = await self.live_stream.fetch_web_stream_data(url=live_url, on_cookies=on_cookies)
         if not json_data["anchor_name"]:
             return StreamData(
                 platform="快手直播",
@@ -132,7 +139,10 @@ class KuaishouHandler(PlatformHandler):
                 is_live=False,
                 extra={"room_status": json_data["room_status"]},
             )
-        return await self.live_stream.fetch_stream_url(json_data, self.record_quality)
+        stream = await self.live_stream.fetch_stream_url(json_data, self.record_quality)
+        if not stream.record_url and stream.m3u8_url:
+            stream.record_url = stream.m3u8_url
+        return stream
 
 
 class HuyaHandler(PlatformHandler):

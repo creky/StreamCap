@@ -481,13 +481,18 @@ class RecordingsPage(PageBase):
             ],
         )
 
+    def _sync_card_order(self):
+        cards = self.app.record_card_manager.cards_obj
+        self.recording_card_area.content.controls[:] = [
+            cards[rec.rec_id]["card"] for rec in reversed(self.app.record_manager.recordings) if rec.rec_id in cards
+        ]
+
     async def add_record_cards(self):
 
         self.loading_indicator.visible = True
         self.loading_indicator.update()
 
         cards_to_create = []
-        existing_cards = []
 
         for recording in self.app.record_manager.recordings:
             if recording.rec_id not in self.app.record_card_manager.cards_obj:
@@ -495,26 +500,17 @@ class RecordingsPage(PageBase):
             else:
                 existing_card = self.app.record_card_manager.cards_obj[recording.rec_id]["card"]
                 existing_card.visible = True
-                existing_cards.append(existing_card)
 
         async def create_card_with_time_range(_recording: Recording):
-            _card = await self.app.record_card_manager.create_card(_recording)
+            await self.app.record_card_manager.create_card(_recording)
             _recording.scheduled_time_range = await self.app.record_manager.get_scheduled_time_range(
                 _recording.scheduled_start_time, _recording.monitor_hours
             )
-            return _card, _recording
 
         if cards_to_create:
-            results = await asyncio.gather(*[create_card_with_time_range(recording) for recording in cards_to_create])
+            await asyncio.gather(*(create_card_with_time_range(recording) for recording in cards_to_create))
 
-            for card, recording in results:
-                self.recording_card_area.content.controls.append(card)
-                self.app.record_card_manager.cards_obj[recording.rec_id]["card"] = card
-
-            if existing_cards:
-                for card in existing_cards:
-                    self.recording_card_area.content.controls.append(card)
-
+        self._sync_card_order()
         self.loading_indicator.visible = False
         self.loading_indicator.update()
         self.recording_card_area.update()
@@ -581,6 +577,7 @@ class RecordingsPage(PageBase):
 
             platform, platform_key = get_platform_info(recording.url)
             recording.platform_user_id = recording_info.get("platform_user_id")
+            recording.kuaishou_profile_url = recording_info.get("kuaishou_profile_url")
             if platform and platform_key:
                 recording.platform = platform
                 recording.platform_key = platform_key
@@ -593,17 +590,14 @@ class RecordingsPage(PageBase):
             await self.app.record_manager.add_recordings(new_recordings)
 
             async def create_card_with_time_range(rec):
-                _card = await self.app.record_card_manager.create_card(rec)
+                await self.app.record_card_manager.create_card(rec)
                 rec.scheduled_time_range = await self.app.record_manager.get_scheduled_time_range(
                     rec.scheduled_start_time, rec.monitor_hours
                 )
-                return _card, rec
 
-            results = await asyncio.gather(*[create_card_with_time_range(rec) for rec in new_recordings])
-
-            for card, recording in results:
-                self.recording_card_area.content.controls.append(card)
-                self.app.record_card_manager.cards_obj[recording.rec_id]["card"] = card
+            await asyncio.gather(*(create_card_with_time_range(rec) for rec in new_recordings))
+            self._sync_card_order()
+            for recording in new_recordings:
                 self.app.page.pubsub.send_others_on_topic("add", recording)
 
             if self._is_active_page():
@@ -728,13 +722,12 @@ class RecordingsPage(PageBase):
         self.loading_indicator.update()
 
         if recording.rec_id not in self.app.record_card_manager.cards_obj:
-            card = await self.app.record_card_manager.create_card(recording, subscribe_add_cards=True)
+            await self.app.record_card_manager.create_card(recording, subscribe_add_cards=True)
             recording.scheduled_time_range = await self.app.record_manager.get_scheduled_time_range(
                 recording.scheduled_start_time, recording.monitor_hours
             )
 
-            self.recording_card_area.content.controls.append(card)
-            self.app.record_card_manager.cards_obj[recording.rec_id]["card"] = card
+            self._sync_card_order()
 
             self.loading_indicator.visible = False
             self.loading_indicator.update()

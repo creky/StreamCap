@@ -1,12 +1,91 @@
 import json
 import re
 from collections.abc import Awaitable, Callable
+from urllib.parse import urlsplit
 
+import httpx
 from streamget import KwaiLiveStream
 from streamget.requests.async_http import async_req
+from streamget.utils import handle_proxy_addr
+
+MOBILE_HEADERS = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Mobile Safari/537.36"}
+
+
+async def resolve_kuaishou_profile(url: str, proxy: str | None = None) -> tuple[str, str | None]:
+    parts = urlsplit(url)
+    if parts.hostname == "v.kuaishou.com":
+        try:
+            async with httpx.AsyncClient(proxy=handle_proxy_addr(proxy), timeout=12, follow_redirects=True) as client:
+                async with client.stream("GET", url, headers=MOBILE_HEADERS) as response:
+                    response.raise_for_status()
+                    parts = urlsplit(str(response.url))
+        except httpx.HTTPError as exc:
+            raise ValueError("无法打开快手分享链接，请检查网络或重新分享主页") from exc
+    elif parts.hostname != "live.kuaishou.com" or not parts.path.startswith("/profile/"):
+        return url, None
+
+    if parts.hostname == "live.kuaishou.com":
+        match = re.fullmatch(r"/(?:profile|u)/([\w-]+)/?", parts.path)
+        mobile_profile = None
+        if match and parts.path.startswith("/profile/"):
+            mobile_profile = parts._replace(
+                scheme="https", netloc="v.m.chenzhongtech.com", path=f"/fw/user/{match[1]}", fragment=""
+            ).geturl()
+    elif parts.hostname and parts.hostname.endswith((".chenzhongtech.com", ".kuaishou.com")):
+        match = re.fullmatch(r"/fw/user/([\w-]+)/?", parts.path)
+        mobile_profile = parts._replace(fragment="").geturl()
+    else:
+        match = None
+    if not match:
+        raise ValueError("快手分享链接未指向主播主页或直播间，请重新复制个人主页链接")
+    return f"https://live.kuaishou.com/u/{match[1]}", mobile_profile
 
 
 class KuaishouLiveStream(KwaiLiveStream):
+    async def fetch_profile_stream(self, profile_url: str, room_url: str) -> dict | None:
+        user_id = urlsplit(room_url).path.rstrip("/").split("/")[-1]
+        parts = urlsplit(profile_url)
+        if not (
+            parts.scheme == "https"
+            and parts.hostname
+            and parts.hostname.endswith((".chenzhongtech.com", ".kuaishou.com"))
+            and parts.path.rstrip("/") == f"/fw/user/{user_id}"
+        ):
+            return None
+        html = await async_req(url=profile_url, proxy_addr=self.proxy_addr, headers=MOBILE_HEADERS, timeout=12)
+        state = re.search(r"<script[^>]*>\s*window\.INIT_STATE\s*=\s*", html)
+        if not state:
+            return None
+        try:
+            data, _ = json.JSONDecoder().raw_decode(html, state.end())
+        except ValueError:
+            return None
+        if not isinstance(data, dict):
+            return None
+        for section in data.values():
+            if not isinstance(section, dict):
+                continue
+            for feed in section.get("feeds") or []:
+                if feed.get("userEid") != user_id or feed.get("living") is not True:
+                    continue
+                name = (feed.get("user") or {}).get("user_name")
+                flv_urls = [item for item in feed.get("playUrls") or [] if item.get("url")]
+                hls_urls = [
+                    group["urls"][0]
+                    for group in sorted(feed.get("multiResolutionHlsPlayUrls") or [], key=lambda g: g.get("level", 0))
+                    if group.get("urls") and group["urls"][0].get("url")
+                ]
+                if not hls_urls and feed.get("hlsPlayUrl"):
+                    hls_urls = [{"url": feed["hlsPlayUrl"]}]
+                if name and (flv_urls or hls_urls):
+                    result = {"type": 2, "is_live": True, "live_url": room_url, "anchor_name": name}
+                    if flv_urls:
+                        result["flv_url_list"] = flv_urls
+                    if hls_urls:
+                        result["m3u8_url_list"] = hls_urls
+                    return result
+        return None
+
     async def fetch_web_stream_data(
         self,
         url: str,

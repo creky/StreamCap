@@ -61,6 +61,7 @@ class Recording:
         self.flv_use_direct_download = flv_use_direct_download
         self.video_bitrate = video_bitrate
         self.platform_user_id = platform_user_id
+        self.kuaishou_profile_url = None
         self.duplicate_names = []
         self.scheduled_time_range = None
         self.title = f"{streamer_name} - {self.quality}"
@@ -117,6 +118,7 @@ class Recording:
             "platform": self.platform,
             "platform_key": self.platform_key,
             "platform_user_id": self.platform_user_id,
+            **({"kuaishou_profile_url": self.kuaishou_profile_url} if self.kuaishou_profile_url else {}),
             "live_url": self.live_url,
             "account_status": self.account_status,
             "only_notify_no_record": self.only_notify_no_record,
@@ -150,6 +152,7 @@ class Recording:
         recording.display_title = data.get("display_title", recording.title)
         recording.last_duration_str = data.get("last_duration")
         recording.platform = data.get("platform")
+        recording.kuaishou_profile_url = data.get("kuaishou_profile_url")
         recording.platform_key = data.get("platform_key")
         recording.live_url = data.get("live_url")
         recording.account_status = data.get("account_status")

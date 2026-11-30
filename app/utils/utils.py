@@ -40,9 +40,16 @@ EMOJI_PATTERN = re.compile(
     flags=re.UNICODE,
 )
 
-URL_PATTERN = re.compile(r"^(https?://)" r"([a-zA-Z0-9-]+\.)+[a-zA-Z0-9]{1,6}" r"(:\d+)?" r"(/\S*)?$")
-
-CONTAINS_URL_PATTERN = re.compile(r"(?i)\bhttps?://" r"(?:[a-zA-Z0-9-]+\.)+[a-zA-Z0-9]{1,6}" r"(?::\d+)?" r"(?:/\S*)?")
+URL_TAIL = r"""[^\s<>"“”‘’《》「」『』【】（），。！？；：、…]*"""
+URL_PATTERN = re.compile(
+    r"(https?)\\?://"
+    r"("
+    rf"v\.kuaishou\.com/[a-z0-9_-]+/?(?:[?#]{URL_TAIL})?"
+    r"|(?:[a-z0-9-]+\.)+[a-z0-9-]+(?::\d+)?"
+    rf"(?:[/?#]{URL_TAIL})?"
+    r")",
+    re.IGNORECASE | re.ASCII,
+)
 
 
 def is_web_session_alive(page) -> bool:
@@ -254,21 +261,15 @@ def clean_name(input_text, default=None):
     return default
 
 
-def is_valid_url(url):
-    try:
-        result = urlparse(url)
-        if not all([result.scheme, result.netloc]):
-            return False
-        return bool(URL_PATTERN.match(url))
-    except ValueError:
-        return False
-
-
-def contains_url(text):
-    try:
-        return bool(CONTAINS_URL_PATTERN.search(text))
-    except ValueError:
-        return False
+def extract_url(text: str) -> str:
+    match = URL_PATTERN.search(text)
+    if not match:
+        return ""
+    address = match[2].rstrip(".,!;'")
+    for opening, closing in (("(", ")"), ("[", "]")):
+        while address.endswith(closing) and address.count(closing) > address.count(opening):
+            address = address[:-1]
+    return f"{match[1].lower()}://{address}"
 
 
 def get_startup_info(system_type: str | None = None):
