@@ -55,6 +55,7 @@
     "clear_all_confirm_tip": "Are you sure you want to clear all recordings?",
     "edit_record": "Edit Recording",
     "add_recording_success_tip": "Tip: Live room added successfully!",
+    "add_duplicate_recording_tip": "Added. Duplicate of {names}.",
     "delete_recording_success_tip": "Tip: Live room deleted successfully!",
     "stop_recording_success_tip": "Tip: Live room monitoring stopped successfully!",
     "start_recording_success_tip": "Tip: Live room monitoring started successfully!",

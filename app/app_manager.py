@@ -57,6 +57,7 @@ class App:
         services.settings_config.language_code = self.settings.language_code or services.settings_config.language_code
         self.language_code = self.settings.language_code
         self.about = AboutPage(self)
+        self.active_recording_dialog = None
         self.recordings = RecordingsPage(self)
         self.home = HomePage(self)
         self.storage = StoragePage(self)

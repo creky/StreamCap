@@ -605,7 +605,13 @@ class RecordingsPage(PageBase):
 
             self._refresh_filter_area()
 
-            await self.app.snack_bar.show_snack_bar(self._["add_recording_success_tip"], bgcolor=ft.Colors.PRIMARY)
+            duplicates = dict.fromkeys(name for rec in new_recordings for name in rec.duplicate_names)
+            if duplicates:
+                names = ("、" if self.app.language_code == "zh_CN" else ", ").join(duplicates)
+                message = self._["add_duplicate_recording_tip"].format(names=names)
+                await self.app.snack_bar.show_snack_bar(message, bgcolor=ft.Colors.PRIMARY, duration=4000)
+            else:
+                await self.app.snack_bar.show_snack_bar(self._["add_recording_success_tip"], bgcolor=ft.Colors.PRIMARY)
 
     async def search_on_click(self, _e):
         """Open the search dialog when the search button is clicked."""

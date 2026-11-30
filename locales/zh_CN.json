@@ -55,6 +55,7 @@
     "clear_all_confirm_tip": "您确定要清空录制列表吗？",
     "edit_record": "编辑录制",
     "add_recording_success_tip": "提示：直播间添加成功！",
+    "add_duplicate_recording_tip": "已添加，与「{names}」重复。",
     "delete_recording_success_tip": "提示：直播间删除成功！",
     "stop_recording_success_tip": "提示：直播间停止监控成功！",
     "start_recording_success_tip": "提示：直播间开始监控成功！",

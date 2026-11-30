@@ -1,7 +1,7 @@
 import asyncio
 import re
-import threading
 from collections import defaultdict
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from urllib.parse import urlsplit
 
@@ -18,12 +18,12 @@ from .stream_manager import LiveStreamRecorder
 
 class GlobalRecordingState:
     recordings = []
-    lock = threading.Lock()
 
 
 class RecordingManager:
     def __init__(self, services):
         self.services = services
+        self._recordings_save_lock = asyncio.Lock()
         self.settings = services.settings_config
         self.periodic_task_started = False
         self.loop_time_seconds = None
@@ -80,9 +80,7 @@ class RecordingManager:
         await self.add_recordings([recording])
 
     async def add_recordings(self, recordings: list[Recording]):
-        with GlobalRecordingState.lock:
-            GlobalRecordingState.recordings.extend(recordings)
-            await self.persist_recordings()
+        await self.persist_recordings(lambda: self.recordings.extend(recordings))
         self.services.run_coro(self.resolve_recording_identities([rec.to_dict() for rec in recordings]))
 
     def register_runtime_task(self, task: asyncio.Task | None):
@@ -110,20 +108,30 @@ class RecordingManager:
         return not pending
 
     async def remove_recording(self, recording: Recording):
-        with GlobalRecordingState.lock:
-            GlobalRecordingState.recordings.remove(recording)
-            await self.persist_recordings()
+        def remove():
+            if recording in self.recordings:
+                self.recordings.remove(recording)
+
+        await self.persist_recordings(remove)
 
     async def clear_all_recordings(self):
-        with GlobalRecordingState.lock:
-            GlobalRecordingState.recordings.clear()
-            await self.persist_recordings()
+        await self.persist_recordings(self.recordings.clear)
 
-    async def persist_recordings(self):
-        """Persist recordings to a JSON file."""
-        self.refresh_recording_duplicates()
-        data_to_save = [rec.to_dict() for rec in self.recordings]
-        await self.services.config_manager.save_recordings_config(data_to_save)
+    async def persist_recordings(self, apply_change: Callable[[], None] | None = None):
+        """Serialize list changes and snapshots on the recording service's event loop."""
+        async def save():
+            async with self._recordings_save_lock:
+                if apply_change is not None:
+                    apply_change()
+                self.refresh_recording_duplicates()
+                snapshot = [rec.to_dict() for rec in self.recordings]
+                await self.services.config_manager.save_recordings_config(snapshot)
+
+        loop = self.services.backend_loop
+        if loop is not None and loop is not asyncio.get_running_loop():
+            await asyncio.shield(asyncio.wrap_future(asyncio.run_coroutine_threadsafe(save(), loop)))
+        else:
+            await asyncio.shield(save())
 
     async def _resolve_platform_user_id(self, url: str, platform_key: str, streamer_name: str) -> str | None:
         if platform_key == "kuaishou":

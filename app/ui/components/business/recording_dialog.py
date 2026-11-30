@@ -39,6 +39,8 @@ class RecordingDialog:
 
     async def show_dialog(self):
         """Show a dialog for adding or editing a recording."""
+        if self.app.active_recording_dialog is not None:
+            return
         initial_values = self.recording.to_dict() if self.recording else {}
 
         config = RecordingConfig(initial_values, self.app.settings.user_config)
@@ -527,7 +529,7 @@ class RecordingDialog:
 
         async def on_confirm(e):
             nonlocal submitting
-            if submitting:
+            if submitting or not dialog.open:
                 return
             submitting = True
             dialog.actions[1].disabled = True
@@ -539,8 +541,12 @@ class RecordingDialog:
                 await on_url_change(e)
 
         async def close_dialog(_):
-            dialog.open = False
-            self.page.update()
+            if dialog.open:
+                dialog.open = False
+                dialog.update()
+
+        async def on_dismiss(_):
+            self.app.active_recording_dialog = None
 
         close_button = ft.IconButton(
             icon=ft.Icons.CLOSE, icon_color=ft.Colors.PRIMARY, tooltip=self._["close"], on_click=close_dialog
@@ -548,8 +554,8 @@ class RecordingDialog:
 
         title_text = self._["edit_record"] if self.recording else self._["add_record"]
         dialog = ft.AlertDialog(
-            open=True,
             modal=True,
+            on_dismiss=on_dismiss,
             title=ft.Row(
                 [
                     ft.Text(title_text, size=16, theme_style=ft.TextThemeStyle.TITLE_LARGE),
@@ -568,8 +574,8 @@ class RecordingDialog:
             shape=ft.RoundedRectangleBorder(radius=10),
         )
 
-        self.page.overlay.append(dialog)
-        self.page.update()
+        self.page.show_dialog(dialog)
+        self.app.active_recording_dialog = dialog
 
 
 class RecordingConfig:
