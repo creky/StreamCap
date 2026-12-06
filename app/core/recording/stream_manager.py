@@ -587,7 +587,7 @@ class LiveStreamRecorder:
 
     async def remove_active_recorder(self):
         try:
-            if self.recording.rec_id in self.services.recording_manager.active_recorders:
+            if self.services.recording_manager.active_recorders.get(self.recording.rec_id) is self:
                 del self.services.recording_manager.active_recorders[self.recording.rec_id]
                 logger.info(f"Removed recorder from active_recorders: {self.recording.rec_id}")
         except Exception as e:
@@ -796,29 +796,14 @@ class LiveStreamRecorder:
                         script_save_type = conversion_target_format
 
                 if self.user_config.get("execute_custom_script") and script_command:
-                    logger.info("Prepare a direct script in the background")
-                    try:
-                        self.services.run_coro(
-                            self.custom_script_execute(
-                                script_command,
-                                record_name,
-                                script_save_file_path,
-                                script_save_type,
-                                self.segment_record,
-                                script_save_type == "mp4",
-                            )
-                        )
-                        logger.success("Successfully added script execution")
-                    except Exception as e:
-                        logger.error(f"Failed to execute custom script: {e}")
-                        await self.custom_script_execute(
-                            script_command,
-                            record_name,
-                            script_save_file_path,
-                            script_save_type,
-                            self.segment_record,
-                            script_save_type == "mp4",
-                        )
+                    self.custom_script_execute(
+                        script_command,
+                        record_name,
+                        script_save_file_path,
+                        script_save_type,
+                        self.segment_record,
+                        script_save_type == "mp4",
+                    )
 
         except Exception as e:
             logger.error(f"An error occurred during the subprocess execution: {e}")
@@ -836,7 +821,9 @@ class LiveStreamRecorder:
             if self.segment_conversion_tasks:
                 await self._drain_output_conversion_tasks(wait_for_all=True)
             self.services.recording_manager.unregister_runtime_task(runtime_task)
-            self.recording.record_url = None
+            await self.remove_active_recorder()
+            if not self.recording.is_recording:
+                self.recording.record_url = None
             self.auto_stop_requested = False
 
         return True
@@ -1003,7 +990,7 @@ class LiveStreamRecorder:
 
         return None
 
-    async def custom_script_execute(
+    def custom_script_execute(
         self,
         script_command: str,
         record_name: str,
@@ -1036,7 +1023,8 @@ class LiveStreamRecorder:
             logger.info("Application is closing, adding script execution task to background service")
             BackgroundService.get_instance().add_task(self.run_script_sync, script_command)
         else:
-            self.services.run_coro(self.run_script_async(script_command))
+            task = asyncio.create_task(self.run_script_async(script_command))
+            self.services.recording_manager.register_runtime_task(task)
 
         logger.success("Script command execution initiated!")
 
@@ -1190,24 +1178,7 @@ class LiveStreamRecorder:
                 return True
 
             if self.user_config.get("execute_custom_script") and script_command:
-                logger.info("Prepare to execute custom script in the background")
-                try:
-                    self.services.run_coro(
-                        self.custom_script_execute(
-                            script_command,
-                            record_name,
-                            save_file_path,
-                            save_type,
-                            False,
-                            False,
-                        )
-                    )
-                    logger.success("Successfully added script execution")
-                except Exception as e:
-                    logger.error(f"Failed to execute custom script: {e}")
-                    await self.custom_script_execute(
-                        script_command, record_name, save_file_path, save_type, False, False
-                    )
+                self.custom_script_execute(script_command, record_name, save_file_path, save_type, False, False)
 
             return True
 
@@ -1217,7 +1188,9 @@ class LiveStreamRecorder:
             return False
         finally:
             self.services.recording_manager.unregister_runtime_task(runtime_task)
-            self.recording.record_url = None
+            await self.remove_active_recorder()
+            if not self.recording.is_recording:
+                self.recording.record_url = None
             self.auto_stop_requested = False
 
     async def stop_recording_notify(self):

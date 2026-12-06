@@ -1,8 +1,9 @@
 import asyncio
 import re
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from ...messages import desktop_notify, message_pusher
@@ -14,6 +15,7 @@ from ..platforms.douyin import DouyinLiveStream
 from ..platforms.platform_handlers import get_platform_info
 from ..runtime.process_manager import BackgroundService
 from .kuaishou_monitor import KuaishouMonitor
+from .platform_directories import platform_directories, rotate_platform_directories
 from .stream_manager import LiveStreamRecorder
 
 
@@ -43,6 +45,7 @@ class RecordingManager:
         self.active_checks = set()
         self.active_recorders = {}
         self.active_runtime_tasks = set()
+        self._deferred_checks: set[str] | None = None
 
     @property
     def app(self):
@@ -465,6 +468,9 @@ class RecordingManager:
         backend_loop = self.services.backend_loop
         if backend_loop is not None and backend_loop is not asyncio.get_running_loop():
             return await asyncio.wrap_future(self.services.run_coro(self.check_if_live(recording)))
+        if self._deferred_checks is not None:
+            self._deferred_checks.add(recording.rec_id)
+            return
         if recording.rec_id in self.active_checks:
             return
         self.active_checks.add(recording.rec_id)
@@ -643,6 +649,11 @@ class RecordingManager:
             if recording.paused_today or not recording.monitor_status:
                 return
 
+            if self._deferred_checks is not None and stream_info.is_live:
+                self._deferred_checks.add(recording.rec_id)
+                recording.status_info = RecordingStatus.MONITORING
+                return
+
             if stream_info.is_live:
                 recording.live_title = stream_info.title
                 recording.title = f"{recording.streamer_name} - {self._[recording.quality]}"
@@ -690,7 +701,12 @@ class RecordingManager:
                     recording.status_info = RecordingStatus.PREPARING_RECORDING
                     recording.loop_time_seconds = self.loop_time_seconds
                     self.start_update(recording)
-                    self.services.run_coro(recorder.start_recording(stream_info))
+                    try:
+                        await recorder.start_recording(stream_info)
+                    except Exception:
+                        await recorder.remove_active_recorder()
+                        recording.is_recording = False
+                        raise
                 else:
                     if recording.notified_live_start:
                         notify_loop_time = user_config.get("notify_loop_time")
@@ -730,9 +746,10 @@ class RecordingManager:
             self.services.broadcast_card_update(recording)
             self.services.broadcast_pubsub("update", recording)
 
-    @staticmethod
-    def start_update(recording: Recording):
+    def start_update(self, recording: Recording):
         """Start the recording process."""
+        if self._deferred_checks is not None:
+            return
         if recording.is_live and not recording.is_recording and not recording.paused_today:
             # Reset cumulative and last durations for a fresh start
             recording.update(
@@ -744,6 +761,53 @@ class RecordingManager:
                 }
             )
             logger.info(f"Started recording for {recording.title}")
+
+    async def switch_platform_directories(self, ask_resume: Callable[[], Awaitable[bool]]) -> tuple[str, str]:
+        loop = asyncio.get_running_loop()
+        if self.services.backend_loop is not None and self.services.backend_loop is not loop:
+
+            async def ask_on_ui():
+                return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(ask_resume(), loop))
+
+            return await asyncio.wrap_future(self.services.run_coro(self.switch_platform_directories(ask_on_ui)))
+
+        if self._deferred_checks is not None:
+            return "switch_in_progress", ""
+        root = Path(self.settings.get_video_save_path())
+        if not self.settings.user_config.get("folder_name_platform"):
+            return "switch_no_directories", ""
+        directories = platform_directories(root, self.recordings)
+        if not directories:
+            return "switch_no_directories", ""
+
+        running = [rec for rec in self.recordings if rec.is_recording]
+        self._deferred_checks = {rec.rec_id for rec in running}
+        try:
+            for rec in running:
+                self.stop_recording(rec)
+                self.services.broadcast_card_update(rec)
+
+            deadline = loop.time() + 60
+            while self.services.recording_enabled:
+                if not self.active_recorders and not any(not task.done() for task in self.active_runtime_tasks):
+                    suffix = rotate_platform_directories(directories)
+                    if suffix:
+                        return "switch_done", suffix
+                remaining = deadline - loop.time()
+                if remaining > 0:
+                    await asyncio.sleep(min(5, remaining))
+                elif await ask_resume():
+                    return "switch_cancelled", ""
+                else:
+                    await asyncio.sleep(30)
+            return "switch_cancelled", ""
+        finally:
+            deferred = self._deferred_checks
+            self._deferred_checks = None
+            if self.services.recording_enabled:
+                for rec in self.recordings:
+                    if rec.rec_id in deferred and rec.monitor_status and not rec.paused_today:
+                        self.services.run_coro(self.check_if_live(rec))
 
     def stop_recording(self, recording: Recording, manually_stopped: bool = True):
         """Stop the recording process."""

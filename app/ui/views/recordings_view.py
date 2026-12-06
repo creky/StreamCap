@@ -4,6 +4,7 @@ import uuid
 import flet as ft
 
 from ...core.platforms.platform_handlers import get_platform_info
+from ...core.recording.platform_directories import DirectoryRestoreError
 from ...core.recording.record_manager import RecordingManager
 from ...models.recording.recording_model import Recording
 from ...utils.logger import logger
@@ -136,6 +137,14 @@ class RecordingsPage(PageBase):
         ]
 
         if not self.app.is_mobile:
+            title_controls.append(
+                ft.IconButton(
+                    icon=ft.Icons.DRIVE_FILE_MOVE,
+                    icon_color=ft.Colors.PRIMARY,
+                    tooltip=self._["switch_platform_directories"],
+                    on_click=self.switch_platform_directories_on_click,
+                )
+            )
             title_controls.append(toggle_view_mode_button)
 
         batch_controls = [
@@ -654,6 +663,60 @@ class RecordingsPage(PageBase):
         self.loading_indicator.update()
 
         await self.app.snack_bar.show_snack_bar(self._["refresh_success_tip"], bgcolor=ft.Colors.PRIMARY)
+
+    async def switch_platform_directories_on_click(self, event):
+        button = event.control
+        if button.disabled:
+            return
+        button.disabled = True
+        button.update()
+        dialog = ft.AlertDialog(modal=True, title=ft.Text(self._["switch_platform_directories"]))
+
+        async def ask(resume=False):
+            answer = asyncio.get_running_loop().create_future()
+
+            async def choose(e):
+                if not answer.done():
+                    answer.set_result(e.control.data)
+
+            dialog.content = ft.Text(self._["switch_busy" if resume else "switch_confirm"])
+            dialog.actions = [
+                ft.TextButton(content=self._["no" if resume else "cancel"], data=False, on_click=choose),
+                ft.TextButton(content=self._["yes" if resume else "sure"], data=True, on_click=choose),
+            ]
+            if resume:
+                dialog.update()
+            else:
+                self.page.show_dialog(dialog)
+            selected = await answer
+            if (resume and not selected) or (not resume and selected):
+                dialog.actions = []
+                dialog.content = ft.Row(
+                    [ft.ProgressRing(width=20, height=20), ft.Text(self._["switch_waiting"])], tight=True
+                )
+                dialog.update()
+            return selected
+
+        async def ask_resume():
+            return await ask(resume=True)
+
+        try:
+            if not await ask():
+                return
+            result, suffix = await self.app.record_manager.switch_platform_directories(ask_resume)
+            message = self._[result].format(suffix=suffix)
+        except DirectoryRestoreError as exc:
+            logger.exception("Failed to restore platform directories")
+            message = self._["switch_restore_failed"].format(names=exc)
+        except OSError as exc:
+            logger.exception("Failed to switch platform directories")
+            message = self._["switch_failed"].format(error=exc)
+        finally:
+            dialog.open = False
+            dialog.update()
+            button.disabled = False
+            self.page.update()
+        await self.app.snack_bar.show_snack_bar(message, duration=5000)
 
     async def start_monitor_recordings_on_click(self, _):
         await self.app.record_manager.check_free_space()
