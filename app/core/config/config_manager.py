@@ -148,11 +148,13 @@ class ConfigManager:
 
             await asyncio.to_thread(_write_sync)
             logger.info(success_message)
+            return True
         except Exception as e:
             logger.error(f"{error_message}: {e}")
+            return False
 
     async def save_recordings_config(self, config):
-        await self._save_config(
+        return await self._save_config(
             self.recordings_config_path,
             config,
             success_message="Recordings configuration saved.",

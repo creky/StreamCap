@@ -410,7 +410,9 @@ class RecordingDialog:
 
         async def prepare_recording_url(url):
             url = url.strip()
-            if url.startswith(("https://v.kuaishou.com/", "https://live.kuaishou.com/profile/")):
+            if self.recording and url != initial_values.get("url") and url.startswith(
+                ("https://v.kuaishou.com/", "https://live.kuaishou.com/profile/")
+            ):
                 proxy = None
                 if self.app.settings.user_config.get("enable_proxy"):
                     proxy = self.app.proxy_manager.get_status_check_proxy()
@@ -432,10 +434,11 @@ class RecordingDialog:
             return url, profile_url
 
         async def submit_recordings_info(event, recordings_info):
-            # Close the dialog first so the UI responds immediately,
-            # then continue with the async save/update work.
-            await close_dialog(event)
-            await self.on_confirm_callback(recordings_info)
+            if self.recording:
+                await close_dialog(event)
+                await self.on_confirm_callback(recordings_info)
+            else:
+                await self.on_confirm_callback(recordings_info, on_saved=lambda: close_dialog(event))
 
         async def submit(e):
 

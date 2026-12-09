@@ -539,7 +539,7 @@ class RecordingsPage(PageBase):
 
         await self.apply_filter()
 
-    async def add_recording(self, recordings_info):
+    async def add_recording(self, recordings_info, on_saved=None):
         user_config = self.app.settings.user_config
         logger.info(f"Add items: {len(recordings_info)}")
 
@@ -585,7 +585,7 @@ class RecordingsPage(PageBase):
                 )
 
             platform, platform_key = get_platform_info(recording.url)
-            recording.platform_user_id = recording_info.get("platform_user_id")
+            recording.fill_missing_identity(recording_info)
             recording.kuaishou_profile_url = recording_info.get("kuaishou_profile_url")
             if platform and platform_key:
                 recording.platform = platform
@@ -596,10 +596,14 @@ class RecordingsPage(PageBase):
             new_recordings.append(recording)
 
         if new_recordings:
-            await self.app.record_manager.add_recordings(new_recordings)
+            if not await self.app.record_manager.add_recordings(new_recordings):
+                await self.app.snack_bar.show_snack_bar(self._["add_recording_save_failed"])
+                return
+            if on_saved:
+                await on_saved()
 
             async def create_card_with_time_range(rec):
-                await self.app.record_card_manager.create_card(rec)
+                await self.app.record_card_manager.create_card(rec, newly_added=True)
                 rec.scheduled_time_range = await self.app.record_manager.get_scheduled_time_range(
                     rec.scheduled_start_time, rec.monitor_hours
                 )

@@ -42,7 +42,7 @@ class CardDialog(ft.AlertDialog):
         save_path = recording.recording_dir or self._["no_recording_dir_tip"]
         status_info = RecordingStatus.MONITORING if recording.monitor_status else RecordingStatus.STOPPED_MONITORING
         recording_status_info = self._[recording.status_info or status_info]
-        if recording.status_info == RecordingStatus.KUAISHOU_COOLDOWN:
+        if recording.status_info in (RecordingStatus.KUAISHOU_COOLDOWN, RecordingStatus.KUAISHOU_PAGE_WAIT):
             recording_status_info = recording_status_info.format(time=recording.kuaishou_resume_time)
         should_push_message = MessagePusher.should_push_message(self.app.settings, recording, message_type="other")
         message_push = self._["enabled"] if should_push_message else self._["disabled"]

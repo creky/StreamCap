@@ -76,6 +76,8 @@ def get_platform_handler(
 
 
 def get_platform_info(record_url: str) -> tuple:
+    if record_url.startswith("https://v.kuaishou.com/"):
+        return "快手直播", "kuaishou"
     platform_map = {
         "douyin.com/": ("抖音直播", "douyin"),
         "https://www.tiktok.com/": ("TikTok直播", "tiktok"),

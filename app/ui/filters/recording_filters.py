@@ -5,6 +5,7 @@ from ..components.state.recording_card_state import RecordingCardState
 class RecordingFilters:
     UNKNOWN_LIVE_STATUSES = (
         RecordingStatus.NOT_IN_SCHEDULED_CHECK, RecordingStatus.AWAITING_ROOM_STATUS, RecordingStatus.KUAISHOU_COOLDOWN,
+        RecordingStatus.KUAISHOU_PAGE_WAIT,
     )
     @staticmethod
     def _is_error_status(recording) -> bool:

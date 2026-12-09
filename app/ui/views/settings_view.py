@@ -127,6 +127,9 @@ class SettingsPage(PageBase):
         select_language = self.user_config.get("language")
         self.language_code = self.language_option.get(select_language, default_language_code)
         self.app.language_code = self.language_code
+        self.app.services.settings_config.language_code = self.language_code
+        locale = ft.Locale(*self.language_code.split("_", 1))
+        self.page.locale_configuration = ft.LocaleConfiguration(supported_locales=[locale], current_locale=locale)
 
     def get_config_value(self, key, default=None):
         return self.user_config.get(key, self.default_config.get(key, default))
@@ -193,6 +196,7 @@ class SettingsPage(PageBase):
             self.load_language()
             self.app.language_manager.load()
             self.app.language_manager.notify_observers()
+            self.page.update()
             self.page.run_task(self.load)
 
         if key == "loop_time_seconds":

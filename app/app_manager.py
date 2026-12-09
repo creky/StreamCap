@@ -54,8 +54,6 @@ class App:
         services.settings_config.adopt_user_config(self.settings.user_config)
         services.settings_config.adopt_cookies_config(self.settings.cookies_config)
         services.settings_config.adopt_accounts_config(self.settings.accounts_config)
-        services.settings_config.language_code = self.settings.language_code or services.settings_config.language_code
-        self.language_code = self.settings.language_code
         self.about = AboutPage(self)
         self.active_recording_dialog = None
         self.recordings = RecordingsPage(self)

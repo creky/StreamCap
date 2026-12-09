@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import Awaitable, Callable
+from functools import partial
 
 import httpx
 import streamget
@@ -9,7 +10,13 @@ from streamget.platforms.douyin.live_stream import DouyinIdentityError
 from ....utils.logger import logger
 from ..douyin import DouyinLiveStream
 from ..errors import trace_error_decorator
-from ..kuaishou import KuaishouLiveStream, KuaishouLoginError, KuaishouPageError, resolve_kuaishou_profile
+from ..kuaishou import (
+    KuaishouLiveStream,
+    KuaishouLoginError,
+    KuaishouPageError,
+    KuaishouRoomRetryError,
+    resolve_kuaishou_profile,
+)
 from .base import PlatformHandler, StreamData
 
 
@@ -79,8 +86,11 @@ class DouyinHandler(PlatformHandler):
         stream_info = await self.live_stream.fetch_stream_url(json_data, self.record_quality)
         owner = json_data.get("owner") or {}
         user_id = owner.get("unique_id")
+        sec_uid = owner.get("sec_uid") or owner.get("secUid")
         if user_id:
             stream_info.extra = (stream_info.extra or {}) | {"platform_user_id": str(user_id)}
+        if sec_uid:
+            stream_info.extra = (stream_info.extra or {}) | {"douyin_sec_uid": sec_uid}
         return stream_info
 
 
@@ -129,22 +139,31 @@ class KuaishouHandler(PlatformHandler):
         if not self.live_stream:
             self.live_stream = KuaishouLiveStream(proxy_addr=self.proxy, cookies=self.cookies)
 
-        async def load(profile):
+        async def load(profile, desktop_query=None):
             room_url, resolved = await resolve_kuaishou_profile(live_url, self.proxy)
             profile = resolved or profile
+            data = None
             if profile:
                 try:
                     data = await self.live_stream.fetch_profile_stream(profile, room_url)
                 except (httpx.HTTPError, KuaishouLoginError, KuaishouPageError):
-                    data = None
-                if data:
+                    pass
+                if data and data.get("is_live"):
                     return data
-            return await self.live_stream.fetch_web_stream_data(url=room_url, on_cookies=on_cookies)
+            fetch_desktop = partial(
+                self.live_stream.fetch_web_stream_data,
+                url=room_url,
+                on_cookies=on_cookies,
+                profile_likely_offline=data is not None and data.get("room_status") == "likely_offline",
+            )
+            return await desktop_query(fetch_desktop) if desktop_query else await fetch_desktop()
 
         try:
             json_data = await room_query(load) if room_query else await load(profile_url)
         except KuaishouLoginError:
             json_data = {"room_status": "login_required"}
+        except KuaishouRoomRetryError:
+            json_data = {"room_status": "pending"}
         except httpx.TimeoutException:
             json_data = {"room_status": "timeout"}
         except (httpx.HTTPError, KuaishouPageError):

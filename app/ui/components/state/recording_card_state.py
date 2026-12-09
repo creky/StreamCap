@@ -16,7 +16,9 @@ class RecordingCardState:
             return CardStateType.STOPPED
         if recording.is_recording:
             return CardStateType.RECORDING
-        elif recording.monitor_status and recording.status_info == RecordingStatus.KUAISHOU_COOLDOWN:
+        elif recording.monitor_status and recording.status_info in (
+            RecordingStatus.KUAISHOU_COOLDOWN, RecordingStatus.KUAISHOU_PAGE_WAIT
+        ):
             return CardStateType.MONITORING
         elif recording.status_info in RecordingCardState.ERROR_STATUSES:
             return CardStateType.ERROR
@@ -99,8 +101,15 @@ class RecordingCardState:
         }
 
         config = configs.get(state, {})
-        if state == CardStateType.MONITORING and recording.status_info == RecordingStatus.KUAISHOU_COOLDOWN:
-            config["text"] = language_dict["kuaishou_retry_at"].format(time=recording.kuaishou_resume_time)
+        if state == CardStateType.MONITORING and recording.status_info in (
+            RecordingStatus.KUAISHOU_COOLDOWN, RecordingStatus.KUAISHOU_PAGE_WAIT
+        ):
+            label = (
+                "kuaishou_retry_at"
+                if recording.status_info == RecordingStatus.KUAISHOU_COOLDOWN
+                else "kuaishou_next_check"
+            )
+            config["text"] = language_dict[label].format(time=recording.kuaishou_resume_time)
             config["tooltip"] = language_dict[recording.status_info].format(time=recording.kuaishou_resume_time)
             config["width"] = None
         elif state == CardStateType.ERROR and recording.status_info in (

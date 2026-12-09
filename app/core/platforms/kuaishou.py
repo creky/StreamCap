@@ -45,13 +45,23 @@ class KuaishouLoginError(ValueError):
     pass
 
 
-def check_access_message(message: str, retry_after: str | None = None):
+class KuaishouRoomRetryError(ValueError):
+    def __init__(self, message: str, frequent: bool):
+        super().__init__(message)
+        self.frequent = frequent
+
+
+def check_access_message(message: str, retry_after: str | None = None, *, room_hint: bool = False):
     pattern = (
         r"(?:访问|请求|操作)(?:次数)?(?:过于|太|过)?频繁|(?:访问|请求)频率过高"
-        r"|too many requests|rate limit exceeded"
+        r"|请求过快|too many requests|rate limit exceeded"
     )
-    if re.search(pattern, message, re.IGNORECASE):
-        raise KuaishouRateLimitError(retry_after)
+    frequent = bool(re.search(pattern, message, re.IGNORECASE))
+    if frequent or "稍后重试" in message:
+        error = KuaishouRateLimitError(retry_after)
+        if room_hint and error.delay is None:
+            raise KuaishouRoomRetryError(message, frequent)
+        raise error
     if re.search(r"请先登录|请重新登录|登录(?:状态)?(?:已失效|失效|已过期|过期)", message):
         raise KuaishouLoginError("快手登录状态已失效")
 
@@ -100,6 +110,10 @@ async def request_page(url: str, headers: dict, proxy: str | None, timeout: int,
         retry_after = response.headers.get("Retry-After")
         if response.status_code == 429:
             raise KuaishouRateLimitError(retry_after)
+        if retry_after:
+            limit = KuaishouRateLimitError(retry_after)
+            if limit.delay is not None:
+                raise limit
         if response.status_code == 401:
             raise KuaishouLoginError("快手要求重新登录")
         body = response.text.lstrip()
@@ -118,8 +132,13 @@ async def request_page(url: str, headers: dict, proxy: str | None, timeout: int,
     except KuaishouRateLimitError as exc:
         exc.anchor = anchor
         exc.stage = stage
-        exc.reason = "HTTP 429" if response.status_code == 429 else "平台提示请求频繁"
+        exc.reason = "HTTP 429" if response.status_code == 429 else (
+            "Retry-After" if exc.delay is not None else "平台提示请求频繁"
+        )
         report("WARNING", f"原因={exc.reason} 异常={type(exc).__name__}", "限频冷却")
+        raise
+    except KuaishouRoomRetryError as exc:
+        report("DEBUG", f"直播间提示={exc}", "等待下一轮检测")
         raise
     except Exception as exc:
         cause = exc.__cause__ or exc
@@ -202,15 +221,41 @@ class KuaishouLiveStream(KwaiLiveStream):
             if not isinstance(data, dict):
                 report("WARNING", "主页状态数据格式异常", "尝试电脑直播间")
                 return None
+            profile_eid = None
+            work_owners = set()
+            has_live_hint = False
+            incomplete = False
             for section in data.values():
                 if not isinstance(section, dict):
                     continue
                 if section.get("error_msg"):
                     check_access_message(str(section["error_msg"]), response.headers.get("Retry-After"))
+                    incomplete = True
+                if section.get("result") == 1:
+                    profile = (section.get("userProfile") or {}).get("profile") or {}
+                    if user_id in (profile.get("eid"), profile.get("kwaiId")):
+                        profile_eid = profile.get("eid")
+                elif "feeds" in section:
+                    incomplete = True
                 for feed in section.get("feeds") or []:
-                    if feed.get("userEid") != user_id or feed.get("living") is not True:
+                    if feed.get("photoId") and feed.get("userEid"):
+                        work_owners.add(feed["userEid"])
+                    if (
+                        feed.get("living")
+                        or feed.get("liveStreamId")
+                        or feed.get("playUrls")
+                        or feed.get("hlsPlayUrl")
+                        or feed.get("multiResolutionHlsPlayUrls")
+                        or feed.get("liveAdaptiveManifest")
+                    ):
+                        has_live_hint = True
+                    if feed.get("living") is not True:
                         continue
-                    name = (feed.get("user") or {}).get("user_name")
+                    user = feed.get("user") or {}
+                    if user_id not in (feed.get("userEid"), user.get("kwaiId")):
+                        report("DEBUG", f"直播主播不匹配 userEid={feed.get('userEid')} kwaiId={user.get('kwaiId')}")
+                        continue
+                    name = user.get("user_name")
                     flv_urls = [item for item in feed.get("playUrls") or [] if item.get("url")]
                     hls_urls = [
                         group["urls"][0]
@@ -230,6 +275,9 @@ class KuaishouLiveStream(KwaiLiveStream):
                         report("DEBUG", f"结果=直播中 直播数据={result}")
                         return result
                     report("WARNING", "缺少主播信息" if not name else "直播中但缺少可用播放地址", "尝试电脑直播间")
+            if profile_eid in work_owners and not incomplete and not has_live_hint:
+                report("DEBUG", "主页有主播作品且无直播标记，疑似未开播", "尝试电脑直播间")
+                return {"room_status": "likely_offline"}
             report("DEBUG", "主页未确认可录制直播", "尝试电脑直播间")
             return None
 
@@ -238,6 +286,7 @@ class KuaishouLiveStream(KwaiLiveStream):
         url: str,
         process_data: bool = True,
         on_cookies: Callable[[dict[str, str]], Awaitable[None]] | None = None,
+        profile_likely_offline: bool = False,
     ) -> dict:
         url = url.strip()
         headers = self._get_pc_headers() | {"cookie": self.cookies or "", "referer": url}
@@ -254,19 +303,22 @@ class KuaishouLiveStream(KwaiLiveStream):
                 raise KuaishouPageError("快手直播页未返回直播数据，请检查登录状态或访问限制")
 
             # The full state contains JavaScript values and generic ban messages; parse only the room data.
-            room = re.search(r'(\{"liveStream".*?),"gameInfo', state.group(1), re.DOTALL)
+            initial_state = state.group(1)
+            room = re.search(r'"playList"\s*:\s*\[\s*(?=\{)', initial_state)
             if not room:
                 check_error_page(html, response.headers.get("Retry-After"))
                 raise KuaishouPageError("快手直播页缺少直播间数据，无法确认开播状态")
             try:
-                room_data = json.loads(room.group(1) + "}")
+                room_data, _ = json.JSONDecoder().raw_decode(initial_state, room.end())
             except json.JSONDecodeError as exc:
                 raise KuaishouPageError("快手直播间数据解析失败") from exc
 
             error = room_data.get("errorType")
-            if error:
-                message = f"{error.get('title', '')}{error.get('content', '')}"
-                check_access_message(message, response.headers.get("Retry-After"))
+            if error and (error.get("title") or error.get("content")):
+                message = " ".join(filter(None, (error.get("title"), error.get("content"))))
+                check_access_message(
+                    message, response.headers.get("Retry-After"), room_hint=response.status_code == 200
+                )
                 account_status = account_error_status(message)
                 if account_status:
                     report("WARNING", f"账号状态={account_status} 原因={message}")
@@ -301,6 +353,10 @@ class KuaishouLiveStream(KwaiLiveStream):
                 result["room_status"] = "offline"
                 return result
             if "author" in room_data and not author and not live_stream:
+                if profile_likely_offline:
+                    report("DEBUG", "结果=未开播 依据=手机主页仅有主播作品且电脑直播间为空")
+                    result["room_status"] = "offline"
+                    return result
                 report("DEBUG", "结果=状态待确认")
                 result["room_status"] = "pending"
                 return result

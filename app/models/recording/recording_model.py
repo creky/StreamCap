@@ -1,4 +1,4 @@
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 
 class Recording:
@@ -61,6 +61,7 @@ class Recording:
         self.flv_use_direct_download = flv_use_direct_download
         self.video_bitrate = video_bitrate
         self.platform_user_id = platform_user_id
+        self.douyin_sec_uid = None
         self.kuaishou_profile_url = None
         self.kuaishou_resume_time = ""
         self.duplicate_names = []
@@ -99,6 +100,13 @@ class Recording:
     def paused_today(self) -> bool:
         return self.skip_recording_date == date.today().isoformat()
 
+    def next_detection_at(self, default_interval):
+        now = datetime.now()
+        started = datetime.combine(now.date(), self.detection_time) if self.detection_time else now
+        if started > now:
+            started -= timedelta(days=1)
+        return started + timedelta(seconds=max(1, self.loop_time_seconds or default_interval))
+
     def to_dict(self):
         """Convert the Recording instance to a dictionary for saving."""
         return {
@@ -119,6 +127,7 @@ class Recording:
             "platform": self.platform,
             "platform_key": self.platform_key,
             "platform_user_id": self.platform_user_id,
+            **({"douyin_sec_uid": self.douyin_sec_uid} if self.douyin_sec_uid else {}),
             **({"kuaishou_profile_url": self.kuaishou_profile_url} if self.kuaishou_profile_url else {}),
             "live_url": self.live_url,
             "account_status": self.account_status,
@@ -153,6 +162,7 @@ class Recording:
         recording.display_title = data.get("display_title", recording.title)
         recording.last_duration_str = data.get("last_duration")
         recording.platform = data.get("platform")
+        recording.douyin_sec_uid = data.get("douyin_sec_uid")
         recording.kuaishou_profile_url = data.get("kuaishou_profile_url")
         recording.platform_key = data.get("platform_key")
         recording.live_url = data.get("live_url")
@@ -161,6 +171,14 @@ class Recording:
         if recording.last_duration_str is not None:
             recording.last_duration = timedelta(seconds=float(recording.last_duration_str))
         return recording
+
+    def fill_missing_identity(self, identity):
+        changed = False
+        for field in ("platform_user_id", "douyin_sec_uid"):
+            if identity.get(field) and not getattr(self, field):
+                setattr(self, field, identity[field])
+                changed = True
+        return changed
 
     def update_title(self, quality_info, prefix=None):
         """Helper method to update the title."""

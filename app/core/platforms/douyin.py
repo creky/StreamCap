@@ -318,6 +318,10 @@ class DouyinLiveStream(BaseDouyinLiveStream):
         return await asyncio.shield(entry[1])
 
     async def get_unique_id(self, url):
+        unique_id, _ = await self.get_user_identity(url)
+        return unique_id
+
+    async def get_user_identity(self, url):
         logger.info("Douyin unique_id lookup start: url={}", urlsplit(url)._replace(query="", fragment="").geturl())
         room, user = await self.resolve(url)
         unique_id = self._remember_user(user, "room_or_profile")
@@ -327,7 +331,7 @@ class DouyinLiveStream(BaseDouyinLiveStream):
             cached = state["users"].get((context, sec_uid))
             if cached and cached[0] > time.monotonic():
                 logger.info("Douyin unique_id resolved: source=cache, sec_uid={}", sec_uid)
-                return cached[1]
+                return cached[1], sec_uid
             async with httpx.AsyncClient(proxy=handle_proxy_addr(self.proxy_addr), timeout=8) as client:
                 for source in ("profile_api", "profile_page", "share_profile") if room else ():
                     candidate = await self._profile(client, sec_uid, source)
@@ -341,7 +345,7 @@ class DouyinLiveStream(BaseDouyinLiveStream):
             bool(room),
             bool(sec_uid),
         )
-        return unique_id
+        return unique_id, sec_uid
 
     async def fetch_app_stream_data(self, url, process_data=True, stream_orientation=1):
         room, user = await self.resolve(url)

@@ -6,6 +6,7 @@ import sys
 import time
 from datetime import datetime
 from functools import partial
+from pathlib import Path
 from typing import TypeVar
 
 from ...messages import desktop_notify, message_pusher
@@ -162,6 +163,61 @@ class LiveStreamRecorder:
         self.recording.recording_dir = output_dir
         self.services.run_coro(self.services.recording_manager.persist_recordings())
         return output_dir
+
+    def _write_streamer_info(self, stream_info: StreamData) -> None:
+        if (
+            not self.user_config.get("folder_name_author")
+            or not stream_info.anchor_name
+            or (stream_info.extra or {}).get("account_status")
+        ):
+            return
+
+        # A saved recording directory may already include the date and title subfolders.
+        output_dir = Path(self.recording.recording_dir)
+        author_name = Path(stream_info.anchor_name)
+        author_dir = Path(self.recording_info["output_dir"])
+        if self.user_config.get("folder_name_platform") and stream_info.platform:
+            author_dir /= stream_info.platform
+        author_dir /= author_name
+        if sys.platform == "linux":
+            author_dir = Path(str(author_dir).replace(" ", "_"))
+        if not output_dir.is_relative_to(author_dir):
+            # Custom save paths can also contain a named streamer folder.
+            for folder in (output_dir, *output_dir.parents[:2]):
+                if Path(folder.name) == author_name:
+                    author_dir = folder
+                    break
+            else:
+                return
+
+        recording = self.recording
+        name = recording.streamer_name or stream_info.anchor_name
+        lines = [" ".join(name.splitlines()), recording.live_url or self.live_url or recording.url]
+        platform = recording.platform or stream_info.platform
+        if platform:
+            lines.append(f"直播平台：{platform}")
+        if recording.platform_user_id:
+            label = "抖音号" if self.platform_key == "douyin" else "平台账号"
+            lines.append(f"{label}：{recording.platform_user_id}")
+        profile_url = None
+        if self.platform_key == "douyin":
+            if recording.douyin_sec_uid:
+                profile_url = f"https://www.douyin.com/user/{recording.douyin_sec_uid}"
+            elif recording.url.startswith("https://www.douyin.com/user/"):
+                profile_url = recording.url
+        elif self.platform_key == "kuaishou":
+            profile_url = recording.kuaishou_profile_url
+        if profile_url:
+            lines.append(f"主播主页：{profile_url.partition('?')[0].partition('#')[0]}")
+
+        info_path = author_dir / f"{stream_info.anchor_name}.txt"
+        try:
+            with info_path.open("x", encoding="utf-8") as info_file:
+                info_file.write("\n".join(lines) + "\n")
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            logger.warning("无法写入主播说明文件 {}：{}", info_path, exc)
 
     def _get_save_path(self, filename: str, use_direct_download: bool = False) -> str:
         suffix = self.save_format
@@ -522,6 +578,8 @@ class LiveStreamRecorder:
         logger.info(f"Save Path: {save_path}")
         self.recording.recording_dir = os.path.dirname(save_path)
         os.makedirs(self.recording.recording_dir, exist_ok=True)
+        if record_url:
+            self._write_streamer_info(stream_info)
 
         try:
             if self.recording.rec_id in self.services.recording_manager.active_recorders:

@@ -2,12 +2,13 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
 from datetime import datetime, timedelta
+from functools import partial
 from urllib.parse import urlsplit
 
 from ...models.recording.recording_status_model import RecordingStatus
 from ...utils import utils
 from ...utils.logger import logger
-from ..platforms.kuaishou import KuaishouRateLimitError, resolve_kuaishou_profile
+from ..platforms.kuaishou import KuaishouRateLimitError, KuaishouRoomRetryError, resolve_kuaishou_profile
 
 
 class KuaishouCooldownError(ValueError):
@@ -27,6 +28,9 @@ class KuaishouMonitor:
         self.resume_time = ""
         self.backoff = 0
         self.wakeup = None
+        self.desktop_room_waits = {}
+        self.last_desktop_limit = None
+        self.desktop_retry_at = 0.0
 
     @staticmethod
     def room_key(recording):
@@ -40,7 +44,7 @@ class KuaishouMonitor:
             if rec.scheduled_recording and rec.scheduled_time_range is not None:
                 if not any(utils.is_current_time_within_range(slot) for slot in rec.scheduled_time_range):
                     continue
-            if urlsplit(rec.live_url or rec.url).hostname == "live.kuaishou.com":
+            if urlsplit(rec.live_url or rec.url).hostname in {"live.kuaishou.com", "v.kuaishou.com"}:
                 yield rec
 
     def mark_limited(self, error: KuaishouRateLimitError):
@@ -117,7 +121,40 @@ class KuaishouMonitor:
                         logger.info("[快手] 分享短链探测成功，恢复错峰检测")
                 return room
 
-    async def fetch(self, recording, load: Callable[[str | None], Awaitable[dict]]) -> dict:
+    async def _fetch_desktop(self, key, room_due, fetch: Callable[[], Awaitable[dict]]) -> dict:
+        # Called under the room lock, so only one desktop probe can run when a pause expires.
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        self.desktop_room_waits = {k: deadline for k, deadline in self.desktop_room_waits.items() if deadline > now}
+        if now < self.desktop_retry_at or key in self.desktop_room_waits:
+            return {"room_status": "page_wait"}
+        probing = bool(self.desktop_retry_at)
+        interval = max(1, self.manager.loop_time_seconds)
+        if probing:
+            self.desktop_retry_at = now + interval
+            logger.info("[快手] 主播={} 电脑入口暂停到期，开始单房间探测", key)
+        try:
+            data = await fetch()
+        except KuaishouRoomRetryError as exc:
+            now = loop.time()
+            self.desktop_room_waits[key] = max(now + 1, room_due)
+            previous = self.last_desktop_limit
+            if exc.frequent:
+                self.last_desktop_limit = (key, now)
+            if probing or (exc.frequent and previous and previous[0] != key and now - previous[1] < interval):
+                self.desktop_retry_at = now + interval
+                self.last_desktop_limit = None
+                self.desktop_room_waits.clear()
+                logger.warning("[快手] 主播={} 电脑入口暂停{}秒，已有手机主页继续按原间隔检测", key, interval)
+            return {"room_status": "page_wait"}
+        if probing:
+            if data.get("room_status") == "pending":
+                return {"room_status": "page_wait"}
+            self.desktop_retry_at = 0.0
+            logger.info("[快手] 主播={} 电脑入口探测成功，恢复错峰检测", key)
+        return data
+
+    async def fetch(self, recording, load) -> dict:
         loop = asyncio.get_running_loop()
         if loop.time() < self.retry_at:
             return {"room_status": "cooldown"}
@@ -128,10 +165,12 @@ class KuaishouMonitor:
         if key not in self.pending:
             count = len({self.room_key(rec) for rec in self.targets()})
             spacing = max(1, self.manager.loop_time_seconds / count) if count > 1 else 1
-            self.pending[key] = loop.create_task(self._fetch_room(key, load, spacing))
+            next_check = recording.next_detection_at(self.manager.loop_time_seconds)
+            room_due = loop.time() + (next_check - datetime.now()).total_seconds()
+            self.pending[key] = loop.create_task(self._fetch_room(key, load, spacing, room_due))
         return await asyncio.shield(self.pending[key])
 
-    async def _fetch_room(self, key, load, spacing):
+    async def _fetch_room(self, key, load, spacing, room_due):
         loop = asyncio.get_running_loop()
         try:
             async with self.lock:
@@ -156,7 +195,7 @@ class KuaishouMonitor:
                 if probing:
                     logger.info("[快手] 主播={} 冷却到期，开始直播间探测", key)
                 try:
-                    data = await load(profile)
+                    data = await load(profile, partial(self._fetch_desktop, key, room_due))
                 except KuaishouRateLimitError as exc:
                     self.mark_limited(exc)
                     return {"room_status": "cooldown"}
@@ -171,7 +210,10 @@ class KuaishouMonitor:
                     # After a probe, ordinary room-specific errors must also go back through normal pacing.
                     if loop.time() >= self.retry_at:
                         self.backoff = 0
-                self.recent[key] = (loop.time() + min(5, self.manager.loop_time_seconds), data)
+                expires = room_due if data.get("room_status") == "page_wait" else (
+                    loop.time() + min(5, self.manager.loop_time_seconds)
+                )
+                self.recent[key] = (expires, data)
                 return data
         finally:
             self.pending.pop(key, None)

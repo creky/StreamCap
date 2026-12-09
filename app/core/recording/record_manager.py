@@ -14,7 +14,7 @@ from ...utils.logger import logger
 from ..platforms.douyin import DouyinLiveStream
 from ..platforms.platform_handlers import get_platform_info
 from ..runtime.process_manager import BackgroundService
-from .kuaishou_monitor import KuaishouMonitor
+from .kuaishou_monitor import KuaishouCooldownError, KuaishouMonitor
 from .platform_directories import platform_directories, rotate_platform_directories
 from .stream_manager import LiveStreamRecorder
 
@@ -82,11 +82,13 @@ class RecordingManager:
             recording.showed_checking_status = True
 
     async def add_recording(self, recording):
-        await self.add_recordings([recording])
+        return await self.add_recordings([recording])
 
     async def add_recordings(self, recordings: list[Recording]):
-        await self.persist_recordings(lambda: self.recordings.extend(recordings))
+        if not await self.persist_recordings(additions=recordings):
+            return False
         self.services.run_coro(self.resolve_recording_identities([rec.to_dict() for rec in recordings]))
+        return True
 
     def register_runtime_task(self, task: asyncio.Task | None):
         if task is None or task in self.active_runtime_tasks:
@@ -122,28 +124,31 @@ class RecordingManager:
     async def clear_all_recordings(self):
         await self.persist_recordings(self.recordings.clear)
 
-    async def persist_recordings(self, apply_change: Callable[[], None] | None = None):
+    async def persist_recordings(self, apply_change: Callable[[], None] | None = None, *, additions=()):
         """Serialize list changes and snapshots on the recording service's event loop."""
         async def save():
             async with self._recordings_save_lock:
                 if apply_change is not None:
                     apply_change()
-                self.refresh_recording_duplicates()
                 snapshot = [rec.to_dict() for rec in self.recordings]
-                await self.services.config_manager.save_recordings_config(snapshot)
+                snapshot.extend(rec.to_dict() for rec in additions)
+                if await self.services.config_manager.save_recordings_config(snapshot) is False:
+                    return False
+                self.recordings.extend(additions)
+                self.refresh_recording_duplicates()
+                return True
 
         loop = self.services.backend_loop
         if loop is not None and loop is not asyncio.get_running_loop():
-            await asyncio.shield(asyncio.wrap_future(asyncio.run_coroutine_threadsafe(save(), loop)))
-        else:
-            await asyncio.shield(save())
+            return await asyncio.shield(asyncio.wrap_future(asyncio.run_coroutine_threadsafe(save(), loop)))
+        return await asyncio.shield(save())
 
-    async def _resolve_platform_user_id(self, url: str, platform_key: str, streamer_name: str) -> str | None:
+    async def _resolve_platform_identity(self, url: str, platform_key: str, streamer_name: str) -> dict:
         if platform_key == "kuaishou":
             path = urlsplit(url).path.strip("/").split("/")
-            return path[1] if len(path) == 2 and path[0] == "u" else None
+            return {"platform_user_id": path[1]} if len(path) == 2 and path[0] == "u" else {}
         if platform_key != "douyin":
-            return None
+            return {}
 
         loop = asyncio.get_running_loop()
         pending = self.identity_requests.get(url)
@@ -154,10 +159,10 @@ class RecordingManager:
                 "Douyin unique_id lookup deferred: retry_in_seconds={}",
                 int(self.identity_retry_after[url] - loop.time()),
             )
-            return None
+            return {}
         pending = loop.create_future()
         self.identity_requests[url] = pending
-        user_id = None
+        identity = {}
         proxy = None
         log_url = urlsplit(url)._replace(query="", fragment="").geturl()
         try:
@@ -165,17 +170,20 @@ class RecordingManager:
                 proxy = self.services.proxy_manager.get_status_check_proxy()
             live_stream = DouyinLiveStream(proxy_addr=proxy, cookies=self.settings.cookies_config.get(platform_key))
             async with self.identity_semaphore, asyncio.timeout(90):
-                user_id = await live_stream.get_unique_id(url)
+                user_id, sec_uid = await live_stream.get_user_identity(url)
                 if user_id:
-                    user_id = str(user_id)
-                    return user_id
+                    identity["platform_user_id"] = str(user_id)
+                if sec_uid:
+                    identity["douyin_sec_uid"] = sec_uid
+                if identity:
+                    return identity
                 logger.warning(
                     "Unable to resolve {} user ID: url={!r}, username={!r}, reason=empty unique_id",
                     platform_key,
                     log_url,
                     streamer_name,
                 )
-                return None
+                return identity
         except Exception as exc:
             logger.warning(
                 "Unable to resolve {} user ID: url={!r}, username={!r}, error={}, detail={}",
@@ -185,18 +193,20 @@ class RecordingManager:
                 type(exc).__name__,
                 self._error_detail(exc),
             )
-            return None
+            return identity
         finally:
-            if user_id:
+            if identity.get("platform_user_id"):
                 self.identity_retry_after.pop(url, None)
             else:
                 self.identity_retry_after[url] = loop.time() + 1800
-                logger.warning(
-                    "Douyin identity incomplete: url={}, retry_after_seconds=1800, recording_blocked_by_identity=false",
+                logger.log(
+                    "INFO" if identity.get("douyin_sec_uid") else "WARNING",
+                    "Douyin unique_id unavailable: url={}, retry_after_seconds=1800, sec_uid_present={}",
                     log_url,
+                    bool(identity.get("douyin_sec_uid")),
                 )
             self.identity_requests.pop(url, None)
-            pending.set_result(user_id)
+            pending.set_result(identity)
 
     def _error_detail(self, exc: Exception) -> str:
         detail = str(exc)
@@ -217,22 +227,26 @@ class RecordingManager:
             return await asyncio.wrap_future(self.services.run_coro(self.resolve_recording_identities(recordings_info)))
         urls = {info["url"] for info in recordings_info}
         existing = [rec for rec in self.recordings if rec.url in urls]
-        known_ids = {rec.url: rec.platform_user_id for rec in existing if rec.platform_user_id}
+        known_ids = defaultdict(dict)
+        for rec in existing:
+            if rec.platform_user_id:
+                known_ids[rec.url]["platform_user_id"] = rec.platform_user_id
+            if rec.douyin_sec_uid:
+                known_ids[rec.url]["douyin_sec_uid"] = rec.douyin_sec_uid
         pending = {
             rec.url: (get_platform_info(rec.url)[1], rec.streamer_name)
             for rec in existing
-            if not rec.platform_user_id
-            and rec.url not in known_ids
+            if not known_ids.get(rec.url, {}).get("platform_user_id")
             and get_platform_info(rec.url)[1] in {"douyin", "kuaishou"}
         }
         resolved = await asyncio.gather(
-            *(self._resolve_platform_user_id(url, platform, name) for url, (platform, name) in pending.items())
+            *(self._resolve_platform_identity(url, platform, name) for url, (platform, name) in pending.items())
         )
-        known_ids.update(zip(pending, resolved))
+        for url, identity in zip(pending, resolved):
+            known_ids[url].update(identity)
         changed = False
         for rec in self.recordings:
-            if not rec.platform_user_id and known_ids.get(rec.url):
-                rec.platform_user_id = known_ids[rec.url]
+            if rec.url in known_ids and rec.fill_missing_identity(known_ids[rec.url]):
                 changed = True
         if changed:
             await self.persist_recordings()
@@ -240,15 +254,20 @@ class RecordingManager:
     def refresh_recording_duplicates(self):
         by_url = defaultdict(list)
         by_user = defaultdict(list)
+        by_douyin_sec_uid = defaultdict(list)
         for recording in self.recordings:
             by_url[recording.url].append(recording)
             platform_key = get_platform_info(recording.url)[1]
             if platform_key in {"douyin", "kuaishou"} and recording.platform_user_id:
                 by_user[(platform_key, recording.platform_user_id)].append(recording)
+            if platform_key == "douyin" and recording.douyin_sec_uid:
+                by_douyin_sec_uid[recording.douyin_sec_uid].append(recording)
 
         for recording in self.recordings:
             platform_key = get_platform_info(recording.url)[1]
             candidates = by_url[recording.url] + by_user.get((platform_key, recording.platform_user_id), [])
+            if platform_key == "douyin":
+                candidates.extend(by_douyin_sec_uid.get(recording.douyin_sec_uid, ()))
             duplicates = {
                 candidate.rec_id: candidate.streamer_name or candidate.url
                 for candidate in candidates
@@ -262,15 +281,11 @@ class RecordingManager:
     async def update_recording_card(self, recording: Recording, updated_info: dict):
         """Update an existing recording object and persist changes to a JSON file."""
         if recording:
-            if (
-                updated_info.get("url") is not None
-                and updated_info.get("url") != recording.url
-                and "live_url" not in updated_info
-            ):
-                updated_info["live_url"] = None
-                updated_info["account_status"] = None
-                if "platform_user_id" not in updated_info:
-                    updated_info["platform_user_id"] = None
+            if updated_info.get("url") is not None and updated_info["url"] != recording.url:
+                updated_info.setdefault("live_url", None)
+                updated_info.setdefault("account_status", None)
+                updated_info.setdefault("platform_user_id", None)
+                updated_info.setdefault("douyin_sec_uid", None)
             recording.update(updated_info)
             await self.persist_recordings()
             if not recording.platform_user_id:
@@ -532,12 +547,32 @@ class RecordingManager:
                 recording.status_info = RecordingStatus.KUAISHOU_COOLDOWN
                 return
 
-            if platform_key == "kuaishou" and not recording.platform_user_id:
-                recording.platform_user_id = await self._resolve_platform_user_id(
+            needs_profile = query_live_url.startswith(("https://v.kuaishou.com/", "https://live.kuaishou.com/profile/"))
+            if needs_profile:
+                proxy = None
+                if self.settings.user_config.get("enable_proxy"):
+                    proxy = self.services.proxy_manager.get_status_check_proxy()
+                try:
+                    query_live_url, profile = await self.kuaishou_monitor.resolve_profile(query_live_url, proxy)
+                except KuaishouCooldownError:
+                    recording.kuaishou_resume_time = self.kuaishou_monitor.resume_time
+                    recording.status_info = RecordingStatus.KUAISHOU_COOLDOWN
+                    return
+                if recording not in self.recordings or recording.url != recording_url:
+                    return
+                recording.live_url = query_live_url
+                recording.kuaishou_profile_url = profile
+            if platform_key == "kuaishou" and (needs_profile or not recording.platform_user_id):
+                identity = await self._resolve_platform_identity(
                     query_live_url, platform_key, recording.streamer_name
                 )
-                if recording.platform_user_id:
+                if recording.fill_missing_identity(identity) or needs_profile:
                     await self.persist_recordings()
+                if recording not in self.recordings or recording.url != recording_url or recording.paused_today:
+                    return
+                if not recording.monitor_status:
+                    recording.status_info = RecordingStatus.STOPPED_MONITORING
+                    return
 
             if platform and platform_key and (recording.platform is None or recording.platform_key is None):
                 recording.platform = platform
@@ -582,13 +617,13 @@ class RecordingManager:
                 async with self.platform_semaphores[platform_key]:
                     stream_info = await recorder.fetch_stream()
                     logger.info(f"Stream Data: {stream_info}")
-            if platform_key == "douyin" and not recording.platform_user_id:
-                user_id = (stream_info.extra or {}).get("platform_user_id") if stream_info else None
-                if user_id and recording.url == recording_url:
-                    recording.platform_user_id = user_id
+            if platform_key == "douyin" and stream_info and recording.url == recording_url:
+                if recording.fill_missing_identity(stream_info.extra or {}):
                     await self.persist_recordings()
-                elif stream_info and stream_info.anchor_name and recording.url == recording_url:
+                elif stream_info.anchor_name and not recording.platform_user_id:
                     self.services.run_coro(self.resolve_recording_identities([recording.to_dict()]))
+            if platform_key == "douyin" and recording.url != recording_url:
+                return
             if stream_info and getattr(stream_info, "live_url", None) and recording.live_url != stream_info.live_url:
                 recording.live_url = stream_info.live_url
                 self.services.run_coro(self.persist_recordings())
@@ -598,6 +633,11 @@ class RecordingManager:
             if room_status == "cooldown":
                 recording.kuaishou_resume_time = self.kuaishou_monitor.resume_time
                 recording.status_info = RecordingStatus.KUAISHOU_COOLDOWN
+                return
+            if room_status == "page_wait":
+                next_check = recording.next_detection_at(self.loop_time_seconds)
+                recording.kuaishou_resume_time = next_check.strftime("%H:%M:%S")
+                recording.status_info = RecordingStatus.KUAISHOU_PAGE_WAIT
                 return
             if room_status in ("login_required", "timeout", "skipped"):
                 recording.status_info = {
