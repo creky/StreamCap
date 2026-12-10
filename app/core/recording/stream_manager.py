@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -19,6 +20,7 @@ from ..media.direct_downloader import DirectStreamDownloader
 from ..platforms import platform_handlers
 from ..platforms.platform_handlers import StreamData
 from ..runtime.process_manager import BackgroundService
+from .output_paths import recording_output_files, reserve_output_stem
 
 T = TypeVar("T")
 
@@ -219,13 +221,6 @@ class LiveStreamRecorder:
         except OSError as exc:
             logger.warning("无法写入主播说明文件 {}：{}", info_path, exc)
 
-    def _get_save_path(self, filename: str, use_direct_download: bool = False) -> str:
-        suffix = self.save_format
-        suffix = "_%03d." + suffix if self.segment_record and not use_direct_download else "." + suffix
-        full_output_dir = self.output_dir if sys.platform != "linux" else self.output_dir.replace(" ", "_")
-        save_file_path = os.path.join(full_output_dir, (filename + suffix).replace(" ", "_"))
-        return save_file_path.replace("\\", "/")
-
     @staticmethod
     def _clean_and_truncate_title(title: str) -> str | None:
         if not title:
@@ -234,28 +229,7 @@ class LiveStreamRecorder:
         return cleaned_title
 
     def _get_output_files(self, save_file_path: str) -> list[str]:
-        normalized_path = save_file_path.replace("\\", "/")
-        if not self.segment_record:
-            return [normalized_path] if os.path.exists(normalized_path) else []
-
-        directory = os.path.dirname(normalized_path)
-        if not os.path.isdir(directory):
-            return []
-
-        filename = os.path.basename(normalized_path)
-        segment_marker = "_%03d."
-        if segment_marker in filename:
-            prefix, suffix = filename.split(segment_marker, maxsplit=1)
-            suffix = "." + suffix
-        else:
-            prefix, suffix = os.path.splitext(filename)
-
-        output_files = []
-        for name in os.listdir(directory):
-            full_path = os.path.join(directory, name).replace("\\", "/")
-            if os.path.isfile(full_path) and name.startswith(prefix) and name.endswith(suffix):
-                output_files.append(full_path)
-        return sorted(output_files)
+        return recording_output_files(save_file_path, self.segment_record)
 
     def _get_output_size(self, save_file_path: str) -> int:
         total_size = 0
@@ -382,6 +356,7 @@ class LiveStreamRecorder:
             if self.platform_key in use_flv_record or self.recording.flv_use_direct_download:
                 self.save_format = "flv"
                 self.recording.record_format = self.save_format
+                self.segment_record = False
                 self.recording.segment_record = False
                 return self.save_format, True
 
@@ -574,13 +549,6 @@ class LiveStreamRecorder:
                 "capturing as TS and converting to the requested format after recording completes"
             )
 
-        save_path = self._get_save_path(filename, use_direct_download)
-        logger.info(f"Save Path: {save_path}")
-        self.recording.recording_dir = os.path.dirname(save_path)
-        os.makedirs(self.recording.recording_dir, exist_ok=True)
-        if record_url:
-            self._write_streamer_info(stream_info)
-
         try:
             if self.recording.rec_id in self.services.recording_manager.active_recorders:
                 old_recorder = self.services.recording_manager.active_recorders[self.recording.rec_id]
@@ -596,20 +564,38 @@ class LiveStreamRecorder:
         except Exception as e:
             logger.error(f"Failed to save recorder instance: {e}")
 
-        if use_direct_download:
-            logger.info(f"Use Direct Downloader to Download FLV Stream: {record_url}")
-            headers = {}
-            header_params = self.get_headers_params(record_url, self.platform_key)
-            if header_params:
-                key, value = header_params.split(":", 1)
-                headers[key] = value
+        output_dir = self.output_dir if sys.platform != "linux" else self.output_dir.replace(" ", "_")
+        preferred = Path(output_dir) / filename.replace(" ", "_")
+        preferred.parent.mkdir(parents=True, exist_ok=True)
+        target = self.get_post_record_conversion_target(
+            self.save_format,
+            requested_save_format,
+            self.user_config.get("convert_to_mp4"),
+            self.uses_temporary_ts_capture,
+        )
+        formats = {self.save_format, target or self.save_format}
+        with ExitStack() as resources:
+            stem = resources.enter_context(reserve_output_stem(preferred, formats, self.segment_record))
+            suffix = "_%03d." if self.segment_record else "."
+            save_path = stem.as_posix() + suffix + self.save_format
+            self.recording.recording_dir = str(preferred.parent)
+            logger.info(f"Save Path: {save_path}")
+            if record_url:
+                self._write_streamer_info(stream_info)
 
-            self.direct_downloader = DirectStreamDownloader(
-                record_url=record_url, save_path=save_path, headers=headers, proxy=self.proxy
-            )
+            if use_direct_download:
+                logger.info(f"Use Direct Downloader to Download FLV Stream: {record_url}")
+                headers = {}
+                header_params = self.get_headers_params(record_url, self.platform_key)
+                if header_params:
+                    key, value = header_params.split(":", 1)
+                    headers[key] = value
 
-            self.services.run_coro(
-                self.start_direct_download(
+                self.direct_downloader = DirectStreamDownloader(
+                    record_url=record_url, save_path=save_path, headers=headers, proxy=self.proxy
+                )
+
+                capture = self.start_direct_download(
                     stream_info.anchor_name,
                     self.live_url,
                     record_url,
@@ -617,31 +603,31 @@ class LiveStreamRecorder:
                     self.save_format,
                     self.user_config.get("custom_script_command"),
                 )
-            )
-        else:
-            ffmpeg_builder = ffmpeg_builders.create_builder(
-                self.save_format,
-                record_url=record_url,
-                proxy=self.proxy,
-                segment_record=self.segment_record,
-                segment_time=self.segment_time,
-                full_path=save_path,
-                headers=self.get_headers_params(record_url, self.platform_key),
-                platform_key=self.platform_key,
-                video_bitrate=self.video_bitrate,
-            )
-            ffmpeg_command = ffmpeg_builder.build_command()
-            self.services.run_coro(
-                self.start_ffmpeg(
+            else:
+                ffmpeg_builder = ffmpeg_builders.create_builder(
+                    self.save_format,
+                    record_url=record_url,
+                    proxy=self.proxy,
+                    segment_record=self.segment_record,
+                    segment_time=self.segment_time,
+                    full_path=save_path,
+                    headers=self.get_headers_params(record_url, self.platform_key),
+                    platform_key=self.platform_key,
+                    video_bitrate=self.video_bitrate,
+                )
+                ffmpeg_command = ffmpeg_builder.build_command()
+                capture = self.start_ffmpeg(
                     stream_info.anchor_name,
                     self.live_url,
                     record_url,
                     ffmpeg_command,
                     self.save_format,
-                    requested_save_format,
+                    target,
                     self.user_config.get("custom_script_command"),
                 )
-            )
+            task = asyncio.create_task(capture)
+            reservation = resources.pop_all()
+            task.add_done_callback(lambda _: reservation.close())
 
     async def remove_active_recorder(self):
         try:
@@ -684,7 +670,7 @@ class LiveStreamRecorder:
         record_url: str,
         ffmpeg_command: list,
         save_type: str,
-        requested_save_type: str,
+        conversion_target_format: str | None,
         script_command: str | None = None,
     ) -> bool:
         """
@@ -707,12 +693,9 @@ class LiveStreamRecorder:
             save_file_path = ffmpeg_command[-1]
             stalled_recording = False
             valid_output = True
-            conversion_target_format = self.get_post_record_conversion_target(
-                capture_format=save_type,
-                requested_format=requested_save_type,
-                convert_to_mp4_setting=self.user_config.get("convert_to_mp4"),
-                uses_temporary_capture=self.uses_temporary_ts_capture,
-            )
+            if self.segment_record:
+                prefix, extension = save_file_path.rsplit("_%03d.", 1)
+                ffmpeg_command[-1] = prefix.replace("%", "%%") + "_%03d." + extension
             delete_original_after_conversion = self.should_delete_original_after_conversion(
                 self.user_config.get("delete_original", False),
                 self.uses_temporary_ts_capture,
@@ -924,7 +907,7 @@ class LiveStreamRecorder:
     def _build_conversion_command(source_file_path: str, target_format: str, save_path: str) -> list[str]:
         base_command = [
             "ffmpeg",
-            "-y",
+            "-n",
             "-i",
             source_file_path,
             "-map",
@@ -1214,7 +1197,7 @@ class LiveStreamRecorder:
 
             await self.remove_active_recorder()
             self.recording.is_recording = False
-            valid_output = self._cleanup_invalid_output_files(save_file_path)
+            valid_output = self.direct_downloader.created_output and self._cleanup_invalid_output_files(save_file_path)
 
             if not self.recording.is_recording:
                 await self._handle_recording_finished(

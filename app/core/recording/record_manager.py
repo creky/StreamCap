@@ -28,7 +28,6 @@ class RecordingManager:
         self.services = services
         self._recordings_save_lock = asyncio.Lock()
         self.settings = services.settings_config
-        self.periodic_task_started = False
         self.loop_time_seconds = None
         self.services.language_manager.add_observer(self)
         self.load_recordings()
@@ -114,28 +113,25 @@ class RecordingManager:
 
         return not pending
 
-    async def remove_recording(self, recording: Recording):
-        def remove():
-            if recording in self.recordings:
-                self.recordings.remove(recording)
-
-        await self.persist_recordings(remove)
-
-    async def clear_all_recordings(self):
-        await self.persist_recordings(self.recordings.clear)
-
-    async def persist_recordings(self, apply_change: Callable[[], None] | None = None, *, additions=()):
-        """Serialize list changes and snapshots on the recording service's event loop."""
+    async def persist_recordings(self, *, additions=(), removals=()):
+        """Commit a single list snapshot on the recording service's event loop."""
         async def save():
             async with self._recordings_save_lock:
-                if apply_change is not None:
-                    apply_change()
-                snapshot = [rec.to_dict() for rec in self.recordings]
-                snapshot.extend(rec.to_dict() for rec in additions)
+                removed = set(removals)
+                updated = [rec for rec in self.recordings if rec not in removed]
+                updated.extend(additions)
+                snapshot = [rec.to_dict() for rec in updated]
                 if await self.services.config_manager.save_recordings_config(snapshot) is False:
                     return False
-                self.recordings.extend(additions)
+
+                for rec in removals:
+                    rec.monitor_status = False
+                    self.stop_recording(rec)
+                self.recordings[:] = updated
                 self.refresh_recording_duplicates()
+                if removals:
+                    self.services.broadcast_card_remove(removals)
+                    self.services.broadcast_pubsub("delete", removals)
                 return True
 
         loop = self.services.backend_loop
@@ -410,13 +406,6 @@ class RecordingManager:
     async def get_selected_recordings(self):
         return [recording for recording in self.recordings if recording.selected]
 
-    async def remove_recordings(self, recordings: list[Recording]):
-        """Remove a recording from the list and update the JSON file."""
-        for recording in recordings:
-            if recording in self.recordings:
-                await self.remove_recording(recording)
-                logger.info(f"Delete Items: {recording.rec_id}-{recording.streamer_name}")
-
     def find_recording_by_id(self, rec_id: str):
         """Find a recording by its ID (hash of dict representation)."""
         for rec in self.recordings:
@@ -442,18 +431,18 @@ class RecordingManager:
                 if not recording.detection_time or is_exceeded:
                     self.services.run_coro(self.check_if_live(recording))
 
-    _periodic_task_running = False
+    _periodic_task: asyncio.Task | None = None
 
     @classmethod
     def is_periodic_task_running(cls):
-        return cls._periodic_task_running
-
-    @classmethod
-    def set_periodic_task_running(cls, value=True):
-        cls._periodic_task_running = value
+        return cls._periodic_task is not None and not cls._periodic_task.done()
 
     async def setup_periodic_live_check(self, interval: int = 180):
         """Set up a periodic task to check live status."""
+
+        loop = self.services.backend_loop
+        if loop is not None and loop is not asyncio.get_running_loop():
+            return await asyncio.wrap_future(self.services.run_coro(self.setup_periodic_live_check(interval)))
 
         async def periodic_check():
             logger.info("Starting periodic live check background task")
@@ -470,10 +459,8 @@ class RecordingManager:
                     await asyncio.sleep(interval)
 
         if not RecordingManager.is_periodic_task_running():
-            RecordingManager.set_periodic_task_running(True)
-            self.periodic_task_started = True
             logger.info(f"Initializing periodic live check task with interval: {interval}s")
-            asyncio.create_task(periodic_check())
+            RecordingManager._periodic_task = asyncio.create_task(periodic_check())
         else:
             logger.info("Periodic live check task already running globally, skipping initialization")
 
@@ -895,14 +882,20 @@ class RecordingManager:
             return str(total_duration).split(".")[0]
 
     async def delete_recording_cards(self, recordings: list[Recording]):
-        self.services.broadcast_card_remove(recordings)
-        self.services.broadcast_pubsub("delete", recordings)
-        await self.remove_recordings(recordings)
+        return await self.persist_recordings(removals=tuple(recordings))
 
     async def check_free_space(self, output_dir: str | None = None):
         disk_space_limit = float(self.settings.user_config.get("recording_space_threshold") or 0)
         output_dir = output_dir or self.settings.get_video_save_path()
-        if utils.check_disk_capacity(output_dir) < disk_space_limit:
+        try:
+            free_space = utils.check_disk_capacity(output_dir)
+        except OSError as exc:
+            self.services.recording_enabled = False
+            logger.warning("Cannot check recording directory {}: {}", output_dir, exc)
+            self.services.broadcast_snack(self._["recording_directory_unavailable"].format(path=output_dir))
+            return
+
+        if free_space < disk_space_limit:
             self.services.recording_enabled = False
             logger.error(f"Disk space remaining is below {disk_space_limit} GB. Recording function disabled")
             self.services.broadcast_snack(

@@ -467,7 +467,9 @@ class RecordingCardManager:
             if recording.is_recording:
                 await self.app.snack_bar.show_snack_bar(self._["please_stop_monitor_tip"])
                 return
-            await self.app.record_manager.delete_recording_cards([recording])
+            if not await self.app.record_manager.delete_recording_cards([recording]):
+                await self.app.snack_bar.show_snack_bar(self._["add_recording_save_failed"], bgcolor=ft.Colors.ERROR)
+                return
             current_page = getattr(self.app, "current_page", None)
             if current_page is not None and getattr(current_page, "page_name", None) == "recordings":
                 current_page.content_area.controls[1] = current_page.create_filter_area()
@@ -478,9 +480,11 @@ class RecordingCardManager:
 
     async def remove_recording_card(self, recordings: list[Recording]):
         try:
-            recordings_page = self.app.current_page
+            recordings_page = self.app.recordings
 
             existing_ids = {rec.rec_id for rec in self.app.record_manager.recordings}
+            if not existing_ids:
+                recordings_page.current_platform_filter = "all"
             remove_ids = {rec.rec_id for rec in recordings}
             keep_ids = existing_ids - remove_ids
 
@@ -499,7 +503,8 @@ class RecordingCardManager:
 
             try:
                 recordings_page.recording_card_area.update()
-                self.app.recordings.refresh_status_counts()
+                recordings_page._refresh_filter_area()
+                recordings_page.refresh_status_counts()
             except (ft.FletPageDisconnectedException, AssertionError) as e:
                 logger.debug(f"Update recording card area failed: {e}")
 

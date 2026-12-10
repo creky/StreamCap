@@ -31,6 +31,7 @@ class DirectStreamDownloader:
         self.process = None
         self.download_task = None
         self.total_bytes = 0
+        self.created_output = False
         self.start_time = None
         self.last_chunk_time = None
         self.read_timeout = 45.0
@@ -73,7 +74,8 @@ class DirectStreamDownloader:
                         final_url = str(response.url)
                         logger.info(f"Redirected {redirect_count} time(s) to: {final_url}")
 
-                    async with aiofiles.open(self.save_path, "wb") as f:
+                    async with aiofiles.open(self.save_path, "xb") as f:
+                        self.created_output = True
                         async for chunk in response.aiter_bytes(self.chunk_size):
                             if self.stop_event.is_set():
                                 break

@@ -85,7 +85,7 @@ class FFmpegCommandBuilder(abc.ABC):
         # fmt: off
         command = [
             "ffmpeg",
-            "-y",
+            "-n",
             "-v", "verbose",
             "-rw_timeout", config["rw_timeout"],
             "-loglevel", "error",

@@ -153,6 +153,7 @@
     "LIVE_STATUS_CHECK_ERROR": "Live status error, check address accessibility",
     "LIVE_BROADCASTING": "Live Broadcasting",
     "not_disk_space_tip": "Insufficient disk storage space, stop recording ⚠️",
+    "recording_directory_unavailable": "Cannot access the recording directory {path}. StreamCap will retry on the next check.",
     "notify": "Notify",
     "live_recording_stopped_message": "Live room recording has been stopped",
     "live_recording_started_message": "Live room recording has been started",

@@ -142,10 +142,16 @@ def remove_emojis(text: str, replace_text: str = "") -> str:
 
 
 def check_disk_capacity(file_path: str | Path, show: bool = False) -> float:
-    absolute_path = os.path.abspath(file_path)
-    directory = os.path.dirname(absolute_path)
-    disk_usage = shutil.disk_usage(directory)
-    disk_root = Path(directory).anchor
+    directory = Path(file_path).absolute()
+    while True:
+        try:
+            disk_usage = shutil.disk_usage(directory)
+            break
+        except FileNotFoundError:
+            if directory.parent == directory:
+                raise
+            directory = directory.parent
+    disk_root = directory.anchor
     free_space_gb = disk_usage.free / (1024**3)
     if show:
         print(

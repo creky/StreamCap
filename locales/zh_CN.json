@@ -153,6 +153,7 @@
     "LIVE_STATUS_CHECK_ERROR": "直播状态检测错误, 请检查地址是否可正常访问",
     "LIVE_BROADCASTING": "正在直播中",
     "not_disk_space_tip": "磁盘存储空间不足, 停止录制 ⚠️",
+    "recording_directory_unavailable": "无法访问录制目录 {path}，将在下一轮巡检时重试。",
     "notify": "通知",
     "live_recording_stopped_message": "直播录制已结束！",
     "live_recording_started_message": "直播正在进行中",
