@@ -1,6 +1,5 @@
 import asyncio
 from collections.abc import Awaitable, Callable
-from contextlib import nullcontext
 from datetime import datetime, timedelta
 from functools import partial
 from urllib.parse import urlsplit
@@ -8,7 +7,14 @@ from urllib.parse import urlsplit
 from ...models.recording.recording_status_model import RecordingStatus
 from ...utils import utils
 from ...utils.logger import logger
-from ..platforms.kuaishou import KuaishouRateLimitError, KuaishouRoomRetryError, resolve_kuaishou_profile
+from ..platforms.kuaishou import (
+    KuaishouLoginError,
+    KuaishouPageError,
+    KuaishouRateLimitError,
+    KuaishouRoomRetryError,
+    resolve_kuaishou_profile,
+)
+from ..platforms.kuaishou_cdp import KuaishouBrowser
 
 
 class KuaishouCooldownError(ValueError):
@@ -16,14 +22,13 @@ class KuaishouCooldownError(ValueError):
 
 
 class KuaishouMonitor:
-    def __init__(self, manager):
+    def __init__(self, manager, max_concurrent):
         self.manager = manager
-        self.lock = asyncio.Lock()
-        self.profile_lock = asyncio.Lock()
-        self.cooldown_started = asyncio.Event()
+        self.max_concurrent = max(1, max_concurrent)
+        self.waiting = {}
+        self.running = set()
         self.pending = {}
         self.recent = {}
-        self.last_start = None
         self.retry_at = 0.0
         self.resume_time = ""
         self.backoff = 0
@@ -31,6 +36,18 @@ class KuaishouMonitor:
         self.desktop_room_waits = {}
         self.last_desktop_limit = None
         self.desktop_retry_at = 0.0
+        self.desktop_probing = False
+        self.browser = KuaishouBrowser(self._login_changed)
+
+    def _login_changed(self, signed_in: bool):
+        if not signed_in:
+            self.manager.services.broadcast_snack(self.manager._["kuaishou_scan_login"], duration=8000)
+            return
+        logger.info("[快手] Chrome 已登录，恢复等待扫码的房间")
+        for rec in self.targets():
+            if rec.status_info == RecordingStatus.KUAISHOU_CDP_LOGIN:
+                self.recent.pop(self.room_key(rec), None)
+                self.manager.services.run_coro(self.manager.check_if_live(rec))
 
     @staticmethod
     def room_key(recording):
@@ -61,8 +78,7 @@ class KuaishouMonitor:
         resume = today + timedelta(seconds=delay)
         self.resume_time = resume.strftime("%H:%M:%S" if resume.date() == today.date() else "%m-%d %H:%M:%S")
         self.recent.clear()
-        self.cooldown_started.set()
-        self.cooldown_started = asyncio.Event()
+        self._dispatch()
         if self.wakeup:
             self.wakeup.cancel()
         self.wakeup = loop.call_at(self.retry_at, self.resume_checks)
@@ -90,51 +106,116 @@ class KuaishouMonitor:
         for rec in self.targets():
             self.manager.services.run_coro(self.manager.check_if_live(rec))
 
-    async def resolve_profile(self, url, proxy):
+    def _set_check_status(self, recording, status):
+        if recording and recording.monitor_status and not recording.paused_today and recording.status_info != status:
+            recording.status_info = status
+            self.manager.services.broadcast_card_update(recording)
+
+    def _dispatch(self):
+        if asyncio.get_running_loop().time() < self.retry_at:
+            for ready in self.waiting:
+                ready.set()
+            self.waiting.clear()
+            return
+
+        limit = 1 if self.backoff else self.max_concurrent
+        while self.waiting and len(self.running) < limit:
+            # Keep FIFO order within each priority, including cards joining an existing request.
+            ready = next(
+                (event for event, cards in self.waiting.items() if any(priority for _, priority in cards)),
+                next(iter(self.waiting)),
+            )
+            del self.waiting[ready]
+            self.running.add(ready)
+            ready.set()
+
+    async def _run_request(self, cards, request):
+        ready = asyncio.Event()
+        self.waiting[ready] = cards
+        try:
+            self._dispatch()
+            if not ready.is_set():
+                for rec, _ in cards:
+                    self._set_check_status(rec, RecordingStatus.KUAISHOU_QUEUED)
+                await ready.wait()
+            if ready not in self.running or asyncio.get_running_loop().time() < self.retry_at:
+                raise KuaishouCooldownError(self.manager._["KUAISHOU_COOLDOWN"].format(time=self.resume_time))
+            for rec, _ in cards:
+                self._set_check_status(rec, RecordingStatus.STATUS_CHECKING)
+            try:
+                return await request()
+            except KuaishouRateLimitError as exc:
+                self.mark_limited(exc)
+                message = self.manager._["KUAISHOU_COOLDOWN"].format(time=self.resume_time)
+                raise KuaishouCooldownError(message) from exc
+        finally:
+            self.waiting.pop(ready, None)
+            self.running.discard(ready)
+            self._dispatch()
+
+    async def _shared_request(self, key, recording, priority, request):
+        if key not in self.pending:
+            cards = []
+            task = asyncio.create_task(self._run_request(cards, request))
+            self.pending[key] = (task, cards)
+        task, cards = self.pending[key]
+        if any(rec and rec.status_info == RecordingStatus.KUAISHOU_QUEUED for rec, _ in cards):
+            self._set_check_status(recording, RecordingStatus.KUAISHOU_QUEUED)
+        cards.append((recording, priority))
+        try:
+            return await asyncio.shield(task)
+        finally:
+            cards.remove((recording, priority))
+            if not cards:
+                self.pending.pop(key)
+                if not task.done():
+                    task.cancel()
+
+    async def resolve_profile(self, url, proxy, recording=None, *, priority=True):
         if urlsplit(url).hostname != "v.kuaishou.com":
-            return await resolve_kuaishou_profile(url, proxy)
+            room, profile, _ = await resolve_kuaishou_profile(url, proxy)
+            return room, profile
         loop = self.manager.services.backend_loop
         if loop is not None and loop is not asyncio.get_running_loop():
-            return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(self.resolve_profile(url, proxy), loop))
-        async with self.profile_lock:
-            if asyncio.get_running_loop().time() < self.retry_at:
-                raise KuaishouCooldownError(self.manager._["KUAISHOU_COOLDOWN"].format(time=self.resume_time))
-            if self.backoff and self.lock.locked():
-                raise KuaishouCooldownError(self.manager._["kuaishou_probe_in_progress"])
-            async with self.lock if self.backoff else nullcontext():
-                probing = bool(self.backoff)
-                if probing:
-                    logger.info("[快手] 冷却到期，开始分享短链探测")
-                try:
-                    room = await resolve_kuaishou_profile(url, proxy)
-                except KuaishouRateLimitError as exc:
-                    self.mark_limited(exc)
-                    message = self.manager._["KUAISHOU_COOLDOWN"].format(time=self.resume_time)
-                    raise KuaishouCooldownError(message) from exc
-                except Exception as exc:
-                    if probing:
-                        logger.warning("[快手] 分享短链探测失败 异常={} 下一步=等待下次探测", type(exc).__name__)
-                    raise
-                if asyncio.get_running_loop().time() >= self.retry_at:
-                    self.backoff = 0
-                    if probing:
-                        logger.info("[快手] 分享短链探测成功，恢复错峰检测")
-                return room
+            job = self.resolve_profile(url, proxy, recording, priority=priority)
+            return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(job, loop))
+        return await self._shared_request(url, recording, priority, partial(self._load_profile, url, proxy))
+
+    async def _load_profile(self, url, proxy):
+        probing = bool(self.backoff)
+        if probing:
+            logger.info("[快手] 冷却到期，开始分享短链探测")
+        room, profile, data = await resolve_kuaishou_profile(url, proxy)
+        now = asyncio.get_running_loop().time()
+        if now >= self.retry_at:
+            if probing:
+                self.backoff = 0
+                logger.info("[快手] 分享短链探测成功，恢复并发检测")
+            if data and data.get("is_live"):
+                key = urlsplit(room).path.rsplit("/", 1)[-1]
+                self.recent[key] = (now + 5, data)
+        return room, profile
 
     async def _fetch_desktop(self, key, room_due, fetch: Callable[[], Awaitable[dict]]) -> dict:
-        # Called under the room lock, so only one desktop probe can run when a pause expires.
         loop = asyncio.get_running_loop()
         now = loop.time()
+        if now < self.retry_at:
+            return {"room_status": "cooldown"}
         self.desktop_room_waits = {k: deadline for k, deadline in self.desktop_room_waits.items() if deadline > now}
-        if now < self.desktop_retry_at or key in self.desktop_room_waits:
+        if self.desktop_probing or now < self.desktop_retry_at or key in self.desktop_room_waits:
             return {"room_status": "page_wait"}
         probing = bool(self.desktop_retry_at)
         interval = max(1, self.manager.loop_time_seconds)
         if probing:
+            self.desktop_probing = True
             self.desktop_retry_at = now + interval
             logger.info("[快手] 主播={} 电脑入口暂停到期，开始单房间探测", key)
         try:
-            data = await fetch()
+            data = None
+            if self.manager.services.backend_loop is None:
+                data = await self.browser.fetch(key)
+            if data is None:
+                data = await fetch()
         except KuaishouRoomRetryError as exc:
             now = loop.time()
             self.desktop_room_waits[key] = max(now + 1, room_due)
@@ -147,73 +228,88 @@ class KuaishouMonitor:
                 self.desktop_room_waits.clear()
                 logger.warning("[快手] 主播={} 电脑入口暂停{}秒，已有手机主页继续按原间隔检测", key, interval)
             return {"room_status": "page_wait"}
+        finally:
+            if probing:
+                self.desktop_probing = False
         if probing:
             if data.get("room_status") == "pending":
                 return {"room_status": "page_wait"}
             self.desktop_retry_at = 0.0
-            logger.info("[快手] 主播={} 电脑入口探测成功，恢复错峰检测", key)
+            logger.info("[快手] 主播={} 电脑入口探测成功，恢复并发检测", key)
         return data
 
-    async def fetch(self, recording, load) -> dict:
+    async def fetch(self, recording, load, *, priority=False) -> dict:
         loop = asyncio.get_running_loop()
         if loop.time() < self.retry_at:
             return {"room_status": "cooldown"}
         key = self.room_key(recording)
         self.recent = {k: entry for k, entry in self.recent.items() if entry[0] > loop.time()}
         if not self.backoff and key in self.recent:
-            return self.recent[key][1]
-        if key not in self.pending:
-            count = len({self.room_key(rec) for rec in self.targets()})
-            spacing = max(1, self.manager.loop_time_seconds / count) if count > 1 else 1
-            next_check = recording.next_detection_at(self.manager.loop_time_seconds)
-            room_due = loop.time() + (next_check - datetime.now()).total_seconds()
-            self.pending[key] = loop.create_task(self._fetch_room(key, load, spacing, room_due))
-        return await asyncio.shield(self.pending[key])
-
-    async def _fetch_room(self, key, load, spacing, room_due):
-        loop = asyncio.get_running_loop()
-        try:
-            async with self.lock:
-                if loop.time() < self.retry_at:
-                    return {"room_status": "cooldown"}
-                if self.last_start is not None and not self.backoff:
-                    wait = self.last_start + spacing - loop.time()
-                    if wait > 0:
-                        try:
-                            await asyncio.wait_for(self.cooldown_started.wait(), wait)
-                        except asyncio.TimeoutError:
-                            pass
-                if loop.time() < self.retry_at:
-                    return {"room_status": "cooldown"}
-                matches = [rec for rec in self.targets() if self.room_key(rec) == key]
-                if not matches:
-                    return {"room_status": "skipped"}
-                # One mobile share page can supply streams for every quality and every card for this anchor.
-                profile = next((rec.kuaishou_profile_url for rec in matches if rec.kuaishou_profile_url), None)
-                self.last_start = loop.time()
-                probing = bool(self.backoff)
-                if probing:
-                    logger.info("[快手] 主播={} 冷却到期，开始直播间探测", key)
-                try:
-                    data = await load(profile, partial(self._fetch_desktop, key, room_due))
-                except KuaishouRateLimitError as exc:
-                    self.mark_limited(exc)
-                    return {"room_status": "cooldown"}
-                except Exception as exc:
-                    if probing:
-                        logger.warning("[快手] 主播={} 探测失败 异常={} 下一步=按正常间隔检测", key, type(exc).__name__)
-                    raise
-                else:
-                    if probing:
-                        logger.info("[快手] 主播={} 探测完成，恢复错峰检测", key)
-                finally:
-                    # After a probe, ordinary room-specific errors must also go back through normal pacing.
-                    if loop.time() >= self.retry_at:
-                        self.backoff = 0
-                expires = room_due if data.get("room_status") == "page_wait" else (
-                    loop.time() + min(5, self.manager.loop_time_seconds)
-                )
-                self.recent[key] = (expires, data)
+            data = self.recent[key][1]
+            if not priority or data.get("is_live"):
                 return data
-        finally:
-            self.pending.pop(key, None)
+        next_check = recording.next_detection_at(self.manager.loop_time_seconds)
+        room_due = loop.time() + (next_check - datetime.now()).total_seconds()
+        request = partial(self._load_room, key, load, room_due)
+        try:
+            return await self._shared_request(key, recording, priority, request)
+        except KuaishouCooldownError:
+            return {"room_status": "cooldown"}
+
+    async def _load_room(self, key, load, room_due):
+        loop = asyncio.get_running_loop()
+        matches = [rec for rec in self.targets() if self.room_key(rec) == key]
+        if not matches:
+            return {"room_status": "skipped"}
+        # One mobile share page can supply streams for every quality and every card for this anchor.
+        source = next((rec for rec in matches if rec.url.startswith("https://v.kuaishou.com/")), None)
+        share = source.url if source else None
+        profile = (source and source.kuaishou_profile_url) or next(
+            (rec.kuaishou_profile_url for rec in matches if rec.kuaishou_profile_url), None
+        )
+
+        async def refresh_profile(proxy):
+            if loop.time() < self.retry_at:
+                return None
+            # Reuse the current slot. Entering resolve_profile's queue here can deadlock a full pool.
+            try:
+                room, updated, data = await resolve_kuaishou_profile(share, proxy)
+            except (KuaishouLoginError, KuaishouPageError):
+                return None
+            if not updated or urlsplit(room).path != f"/u/{key}":
+                return None
+            if (data or {}).get("room_status") == "profile_invalid":
+                return None
+            changed = False
+            for rec in matches:
+                if rec in self.manager.recordings and rec.url == share and rec.kuaishou_profile_url != updated:
+                    rec.kuaishou_profile_url = updated
+                    changed = True
+            if changed:
+                await self.manager.persist_recordings()
+            return data
+
+        probing = bool(self.backoff)
+        if probing:
+            logger.info("[快手] 主播={} 冷却到期，开始直播间探测", key)
+        try:
+            data = await load(profile, partial(self._fetch_desktop, key, room_due), refresh_profile if share else None)
+        except KuaishouRateLimitError:
+            raise
+        except Exception as exc:
+            if probing:
+                self.backoff = 0
+                logger.warning("[快手] 主播={} 探测失败 异常={} 下一步=按正常间隔检测", key, type(exc).__name__)
+            raise
+        if probing:
+            self.backoff = 0
+            logger.info("[快手] 主播={} 探测完成，恢复并发检测", key)
+        if loop.time() < self.retry_at and not data.get("is_live"):
+            return {"room_status": "cooldown"}
+        if data.get("room_status") == "cdp_login":
+            return data
+        expires = room_due if data.get("room_status") == "page_wait" else (
+            loop.time() + min(5, self.manager.loop_time_seconds)
+        )
+        self.recent[key] = (expires, data)
+        return data

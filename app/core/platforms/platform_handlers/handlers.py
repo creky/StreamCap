@@ -15,6 +15,7 @@ from ..kuaishou import (
     KuaishouLoginError,
     KuaishouPageError,
     KuaishouRoomRetryError,
+    KuaishouTimeoutError,
     resolve_kuaishou_profile,
 )
 from .base import PlatformHandler, StreamData
@@ -139,24 +140,48 @@ class KuaishouHandler(PlatformHandler):
         if not self.live_stream:
             self.live_stream = KuaishouLiveStream(proxy_addr=self.proxy, cookies=self.cookies)
 
-        async def load(profile, desktop_query=None):
-            room_url, resolved = await resolve_kuaishou_profile(live_url, self.proxy)
+        async def load(profile, desktop_query=None, refresh_profile=None):
+            room_url, resolved, data = await resolve_kuaishou_profile(live_url, self.proxy)
             profile = resolved or profile
-            data = None
-            if profile:
+            if profile and data is None:
                 try:
                     data = await self.live_stream.fetch_profile_stream(profile, room_url)
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code in (404, 410):
+                        data = {"room_status": "profile_invalid"}
                 except (httpx.HTTPError, KuaishouLoginError, KuaishouPageError):
                     pass
-                if data and data.get("is_live"):
-                    return data
+            if (data or {}).get("room_status") == "profile_invalid" or (refresh_profile and not profile):
+                data = await refresh_profile(self.proxy) if refresh_profile else None
+                if not data:
+                    profile = None
+            if data and data.get("is_live"):
+                return data
+            public = None
+            if not profile:
+                try:
+                    public = await self.live_stream.fetch_public_profile(room_url)
+                except (httpx.HTTPError, KuaishouLoginError, KuaishouPageError):
+                    pass
+                if public and public["room_status"] == "offline":
+                    return public
             fetch_desktop = partial(
                 self.live_stream.fetch_web_stream_data,
                 url=room_url,
                 on_cookies=on_cookies,
                 profile_likely_offline=data is not None and data.get("room_status") == "likely_offline",
             )
-            return await desktop_query(fetch_desktop) if desktop_query else await fetch_desktop()
+            try:
+                result = await desktop_query(fetch_desktop) if desktop_query else await fetch_desktop()
+            except (httpx.HTTPError, KuaishouLoginError, KuaishouPageError, KuaishouRoomRetryError):
+                if public:
+                    return public
+                raise
+            if result.get("is_live") or result.get("account_status") or result.get("room_status") in (
+                "cooldown", "cdp_login"
+            ):
+                return result
+            return public or result
 
         try:
             json_data = await room_query(load) if room_query else await load(profile_url)
@@ -164,7 +189,7 @@ class KuaishouHandler(PlatformHandler):
             json_data = {"room_status": "login_required"}
         except KuaishouRoomRetryError:
             json_data = {"room_status": "pending"}
-        except httpx.TimeoutException:
+        except (httpx.TimeoutException, KuaishouTimeoutError):
             json_data = {"room_status": "timeout"}
         except (httpx.HTTPError, KuaishouPageError):
             return []
@@ -172,10 +197,10 @@ class KuaishouHandler(PlatformHandler):
             return StreamData(
                 platform=self.platform, is_live=False, extra={"account_status": json_data["account_status"]}
             )
-        if not json_data.get("anchor_name"):
+        if not json_data.get("anchor_name") or json_data.get("room_status") in ("waiting_stream", "offline"):
             return StreamData(
                 platform="快手直播",
-                anchor_name="",
+                anchor_name=json_data.get("anchor_name") or "",
                 live_url=json_data.get("live_url", live_url),
                 is_live=False,
                 extra={"room_status": json_data["room_status"]},

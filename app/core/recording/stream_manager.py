@@ -457,7 +457,7 @@ class LiveStreamRecorder:
 
         return converted_outputs
 
-    async def fetch_stream(self) -> StreamData | None:
+    async def fetch_stream(self, *, priority=False) -> StreamData | None:
         logger.info(f"Live URL: {self.live_url}")
         total_attempts = 1 if self.platform_key == "kuaishou" else self._get_status_check_attempts()
         last_stream_info = None
@@ -494,7 +494,9 @@ class LiveStreamRecorder:
                     self.live_url,
                     on_cookies=self.services.merge_kuaishou_cookies,
                     profile_url=self.recording.kuaishou_profile_url,
-                    room_query=partial(self.services.recording_manager.kuaishou_monitor.fetch, self.recording),
+                    room_query=partial(
+                        self.services.recording_manager.kuaishou_monitor.fetch, self.recording, priority=priority
+                    ),
                 )
             else:
                 stream_info = await handler.get_stream_info(self.live_url)

@@ -479,7 +479,8 @@ class RecordingDialog:
                 recordings_info = [
                     {
                         "rec_id": rec_id,
-                        "url": live_url,
+                        "url": url,
+                        **({"live_url": live_url} if live_url != url else {}),
                         "kuaishou_profile_url": profile_url,
                         "streamer_name": anchor_name,
                         "record_format": record_format_field.value,

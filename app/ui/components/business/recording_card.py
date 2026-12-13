@@ -368,37 +368,12 @@ class RecordingCardManager:
 
     async def update_monitor_state(self, recording: Recording):
         """Update the monitor button state based on the current monitoring status."""
-        if recording.paused_today:
-            await self.app.record_manager.start_monitor_recording(recording)
-            await self.app.snack_bar.show_snack_bar(self._["start_monitor_tip"], ft.Colors.GREEN)
-            return
-        recording.skip_recording_date = None
-        if recording.monitor_status:
-            recording.update(
-                {
-                    "recording": False,
-                    "monitor_status": not recording.monitor_status,
-                    "status_info": RecordingStatus.STOPPED_MONITORING,
-                    "display_title": f"[{self._['monitor_stopped']}] {recording.title}",
-                }
-            )
-            self.app.record_manager.stop_recording(recording, manually_stopped=True)
+        if recording.monitor_status and not recording.paused_today:
+            await self.app.record_manager.stop_monitor_recording(recording)
             self.app.page.run_task(self.app.snack_bar.show_snack_bar, self._["stop_monitor_tip"])
         else:
-            recording.update(
-                {
-                    "monitor_status": not recording.monitor_status,
-                    "status_info": RecordingStatus.STATUS_CHECKING,
-                    "display_title": f"{recording.title}",
-                    "showed_checking_status": False,
-                }
-            )
-            self.app.page.run_task(self.app.record_manager.check_if_live, recording)
+            await self.app.record_manager.start_monitor_recording(recording)
             self.app.page.run_task(self.app.snack_bar.show_snack_bar, self._["start_monitor_tip"], ft.Colors.GREEN)
-
-        await self.update_card(recording)
-        self.app.page.pubsub.send_others_on_topic("update", recording)
-        self.app.services.run_coro(self.app.record_manager.persist_recordings())
 
     async def show_recording_info_dialog(self, recording: Recording):
         """Display a dialog with detailed information about the recording."""
@@ -445,7 +420,8 @@ class RecordingCardManager:
                     await self.app.record_manager.check_if_live(recording)
                     if recording.status_info in (
                         RecordingStatus.AWAITING_ROOM_STATUS, RecordingStatus.KUAISHOU_COOLDOWN,
-                        RecordingStatus.KUAISHOU_PAGE_WAIT,
+                        RecordingStatus.KUAISHOU_QUEUED, RecordingStatus.KUAISHOU_CDP_LOGIN,
+                        RecordingStatus.KUAISHOU_PAGE_WAIT, RecordingStatus.KUAISHOU_LIVE_WAIT,
                         RecordingStatus.KUAISHOU_LOGIN_REQUIRED, RecordingStatus.KUAISHOU_TIMEOUT,
                     ):
                         message = self._[recording.status_info].format(time=recording.kuaishou_resume_time)

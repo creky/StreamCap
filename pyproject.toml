@@ -12,6 +12,7 @@ dependencies = [
     "flet[desktop,cli]==0.85.3",
     "flet-video==0.85.3",
     "httpx[http2]>=0.28.1",
+    "websockets>=15",
     "requests>=2.31.0",
     "loguru>=0.7.3",
     "pycryptodome>=3.20.0",
@@ -58,6 +59,7 @@ packages = [
 flet = { version = "0.85.3", extras = ["desktop", "cli"] }
 flet-video = "^0.85.3"
 httpx = "^0.28.1"
+websockets = ">=15"
 streamget = { path = "../Streamget", develop = true }
 requests = ">=2.31.0"
 loguru = ">=0.7.3"

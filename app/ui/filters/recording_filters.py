@@ -5,7 +5,7 @@ from ..components.state.recording_card_state import RecordingCardState
 class RecordingFilters:
     UNKNOWN_LIVE_STATUSES = (
         RecordingStatus.NOT_IN_SCHEDULED_CHECK, RecordingStatus.AWAITING_ROOM_STATUS, RecordingStatus.KUAISHOU_COOLDOWN,
-        RecordingStatus.KUAISHOU_PAGE_WAIT,
+        RecordingStatus.KUAISHOU_PAGE_WAIT, RecordingStatus.KUAISHOU_CDP_LOGIN,
     )
     @staticmethod
     def _is_error_status(recording) -> bool:
@@ -14,7 +14,7 @@ class RecordingFilters:
     @staticmethod
     def _is_live_status(recording) -> bool:
         return (
-            recording.is_live
+            (recording.is_live or recording.status_info == RecordingStatus.KUAISHOU_LIVE_WAIT)
             and not recording.paused_today
             and recording.monitor_status
             and not recording.is_recording
@@ -26,6 +26,7 @@ class RecordingFilters:
     def _is_offline_status(recording) -> bool:
         return (
             not recording.is_live
+            and recording.status_info != RecordingStatus.KUAISHOU_LIVE_WAIT
             and not recording.paused_today
             and recording.monitor_status
             and recording.status_info not in RecordingCardState.ERROR_STATUSES

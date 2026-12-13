@@ -1,6 +1,7 @@
 flet[desktop,cli]==0.85.3
 flet-video==0.85.3
 httpx>=0.28.1
+websockets>=15
 -e ../Streamget
 requests>=2.31.0
 loguru>=0.7.3

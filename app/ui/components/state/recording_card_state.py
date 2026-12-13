@@ -12,31 +12,26 @@ class RecordingCardState:
 
     @staticmethod
     def get_card_state(recording: Recording) -> CardStateType:
-        if recording.paused_today:
+        if recording.paused_today or not recording.monitor_status:
             return CardStateType.STOPPED
         if recording.is_recording:
             return CardStateType.RECORDING
-        elif recording.monitor_status and recording.status_info in (
-            RecordingStatus.KUAISHOU_COOLDOWN, RecordingStatus.KUAISHOU_PAGE_WAIT
+        elif recording.status_info in (
+            RecordingStatus.KUAISHOU_QUEUED, RecordingStatus.KUAISHOU_COOLDOWN, RecordingStatus.KUAISHOU_PAGE_WAIT,
+            RecordingStatus.KUAISHOU_CDP_LOGIN,
         ):
             return CardStateType.MONITORING
         elif recording.status_info in RecordingCardState.ERROR_STATUSES:
             return CardStateType.ERROR
         elif recording.is_checking:
             return CardStateType.CHECKING
-        elif recording.monitor_status and recording.status_info == RecordingStatus.AWAITING_ROOM_STATUS:
+        elif recording.status_info == RecordingStatus.AWAITING_ROOM_STATUS:
             return CardStateType.MONITORING
-        elif recording.is_live and recording.monitor_status and not recording.is_recording:
+        elif recording.is_live or recording.status_info == RecordingStatus.KUAISHOU_LIVE_WAIT:
             return CardStateType.LIVE
-        elif (
-            not recording.is_live
-            and recording.monitor_status
-            and recording.status_info != RecordingStatus.NOT_IN_SCHEDULED_CHECK
-        ):
-            return CardStateType.OFFLINE
-        elif not recording.monitor_status or recording.status_info == RecordingStatus.NOT_IN_SCHEDULED_CHECK:
+        elif recording.status_info == RecordingStatus.NOT_IN_SCHEDULED_CHECK:
             return CardStateType.STOPPED
-        return CardStateType.UNKNOWN
+        return CardStateType.OFFLINE
 
     @staticmethod
     def get_border_color(recording: Recording) -> ft.Colors:
@@ -101,7 +96,18 @@ class RecordingCardState:
         }
 
         config = configs.get(state, {})
-        if state == CardStateType.MONITORING and recording.status_info in (
+        if state == CardStateType.LIVE and recording.status_info == RecordingStatus.KUAISHOU_LIVE_WAIT:
+            config["text"] = language_dict["kuaishou_live_wait_label"]
+            config["tooltip"] = language_dict[recording.status_info]
+            config["width"] = None
+        elif state == CardStateType.MONITORING and recording.status_info == RecordingStatus.KUAISHOU_CDP_LOGIN:
+            config["text"] = language_dict[recording.status_info]
+            config["tooltip"] = language_dict["kuaishou_scan_login"]
+            config["width"] = None
+        elif state == CardStateType.MONITORING and recording.status_info == RecordingStatus.KUAISHOU_QUEUED:
+            config["text"] = language_dict[recording.status_info]
+            config["width"] = None
+        elif state == CardStateType.MONITORING and recording.status_info in (
             RecordingStatus.KUAISHOU_COOLDOWN, RecordingStatus.KUAISHOU_PAGE_WAIT
         ):
             label = (
