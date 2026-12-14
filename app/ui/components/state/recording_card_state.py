@@ -96,7 +96,12 @@ class RecordingCardState:
         }
 
         config = configs.get(state, {})
-        if state == CardStateType.LIVE and recording.status_info == RecordingStatus.KUAISHOU_LIVE_WAIT:
+        if state == CardStateType.LIVE and recording.status_info in (
+            RecordingStatus.STRATEGY_PAUSED, RecordingStatus.STRATEGY_COMPLETE
+        ):
+            config["text"] = language_dict[recording.status_info]
+            config["width"] = None
+        elif state == CardStateType.LIVE and recording.status_info == RecordingStatus.KUAISHOU_LIVE_WAIT:
             config["text"] = language_dict["kuaishou_live_wait_label"]
             config["tooltip"] = language_dict[recording.status_info]
             config["width"] = None

@@ -1,5 +1,6 @@
 import asyncio
 import re
+import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
@@ -44,6 +45,7 @@ class RecordingManager:
         self.identity_retry_after = {}
         self.active_checks: dict[str, asyncio.Task] = {}
         self.active_recorders = {}
+        self.strategy_checks = {}
         self.active_runtime_tasks = set()
         self._deferred_checks: set[str] | None = None
 
@@ -126,6 +128,7 @@ class RecordingManager:
                     return False
 
                 for rec in removals:
+                    self.cancel_strategy_check(rec)
                     rec.monitor_status = False
                     self.stop_recording(rec)
                 self.recordings[:] = updated
@@ -306,6 +309,7 @@ class RecordingManager:
         if backend_loop is not None and backend_loop is not asyncio.get_running_loop():
             return await asyncio.wrap_future(self.services.run_coro(self.pause_recording_today(recording)))
         recording.skip_recording_date = datetime.now().date().isoformat()
+        self.cancel_strategy_check(recording)
         self.stop_recording(recording, manually_stopped=True)
         recording.status_info = RecordingStatus.NOT_RECORDING_TODAY
         self.services.broadcast_card_update(recording)
@@ -350,6 +354,7 @@ class RecordingManager:
             return await asyncio.wrap_future(self.services.run_coro(self.stop_monitor_recording(recording, auto_save)))
         recording.skip_recording_date = None
         if recording.monitor_status:
+            self.cancel_strategy_check(recording)
             self.stop_recording(recording, manually_stopped=True)
             await self._update_recording(
                 recording=recording,
@@ -423,6 +428,22 @@ class RecordingManager:
             if rec.rec_id == rec_id:
                 return rec
         return None
+
+    def cancel_strategy_check(self, recording):
+        handle = self.strategy_checks.pop(recording.rec_id, None)
+        if handle:
+            handle.cancel()
+
+    def schedule_strategy_check(self, recording, due):
+        self.cancel_strategy_check(recording)
+
+        def resume():
+            self.strategy_checks.pop(recording.rec_id, None)
+            if recording.monitor_status and not recording.paused_today and self.services.recording_enabled:
+                self.services.run_coro(self.check_if_live(recording))
+
+        delay = max(0, due - time.time())
+        self.strategy_checks[recording.rec_id] = asyncio.get_running_loop().call_later(delay, resume)
 
     async def check_all_live_status(self):
         """Check the live status of all recordings and update their display titles."""
@@ -689,7 +710,7 @@ class RecordingManager:
             if stream_info.anchor_name and self.settings.user_config.get("remove_emojis"):
                 stream_info.anchor_name = utils.clean_name(stream_info.anchor_name, self._["live_room"])
 
-            anchor_name = stream_info.anchor_name.strip()
+            anchor_name = (stream_info.anchor_name or "").strip()
             if anchor_name and anchor_name != recording.streamer_name:
                 recording.streamer_name = anchor_name
                 recording.update_title(self._[recording.quality])
@@ -707,6 +728,12 @@ class RecordingManager:
                 recording.status_info = RecordingStatus.MONITORING
                 return
 
+            if recording.strategy_state and stream_info.is_live is None and room_status != "offline":
+                recording.status_info = RecordingStatus.LIVE_STATUS_CHECK_ERROR
+                return
+            can_record = await recorder.strategy.prepare(stream_info.is_live)
+            if recording.paused_today or not recording.monitor_status:
+                return
             if stream_info.is_live:
                 recording.live_title = stream_info.title
                 recording.title = f"{recording.streamer_name} - {self._[recording.quality]}"
@@ -751,6 +778,8 @@ class RecordingManager:
                     recording.notified_live_start = True
 
                 if not recording.only_notify_no_record:
+                    if not can_record:
+                        return
                     recording.status_info = RecordingStatus.PREPARING_RECORDING
                     recording.loop_time_seconds = self.loop_time_seconds
                     self.start_update(recording)
@@ -848,6 +877,18 @@ class RecordingManager:
                 if not self.active_recorders and not any(not task.done() for task in self.active_runtime_tasks):
                     suffix = rotate_platform_directories(directories)
                     if suffix:
+                        moved_parts = False
+                        for rec in self.recordings:
+                            for part in rec.strategy_state.get("parts", []):
+                                path = Path(part["path"])
+                                for folder in directories:
+                                    if path.is_relative_to(folder):
+                                        archived = folder.with_name(folder.name + suffix)
+                                        part["path"] = str(archived / path.relative_to(folder))
+                                        moved_parts = True
+                                        break
+                        if moved_parts:
+                            await self.persist_recordings()
                         return "switch_done", suffix
                 remaining = deadline - loop.time()
                 if remaining > 0:

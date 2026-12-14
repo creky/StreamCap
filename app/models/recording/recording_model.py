@@ -1,5 +1,7 @@
 from datetime import date, datetime, timedelta
 
+RECORDING_STRATEGIES = ("full", "minutes_30", "minutes_60", "hourly")
+
 
 class Recording:
     def __init__(
@@ -51,6 +53,8 @@ class Recording:
         self.skip_recording_date = None
         self.segment_record = segment_record
         self.segment_time = segment_time
+        self.recording_strategy = "inherit"
+        self.strategy_state = {}
         self.streamer_name = streamer_name
         self.scheduled_recording = scheduled_recording
         self.scheduled_start_time = scheduled_start_time
@@ -117,6 +121,8 @@ class Recording:
             "quality": self.quality,
             "segment_record": self.segment_record,
             "segment_time": self.segment_time,
+            "recording_strategy": self.recording_strategy,
+            **({"strategy_state": self.strategy_state} if self.strategy_state else {}),
             "monitor_status": self.monitor_status,
             "skip_recording_date": self.skip_recording_date,
             "scheduled_recording": self.scheduled_recording,
@@ -168,6 +174,8 @@ class Recording:
         recording.live_url = data.get("live_url")
         recording.account_status = data.get("account_status")
         recording.skip_recording_date = data.get("skip_recording_date")
+        recording.recording_strategy = data.get("recording_strategy", "inherit")
+        recording.strategy_state = data.get("strategy_state") or {}
         if recording.last_duration_str is not None:
             recording.last_duration = timedelta(seconds=float(recording.last_duration_str))
         return recording

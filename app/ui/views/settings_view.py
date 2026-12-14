@@ -9,6 +9,7 @@ from ...core.runtime.scheduled_shutdown import MAX_QUICK_SHUTDOWN_HOURS
 from ...models.media.audio_format_model import AudioFormat
 from ...models.media.video_format_model import VideoFormat
 from ...models.media.video_quality_model import VideoQuality
+from ...models.recording.recording_model import RECORDING_STRATEGIES
 from ...utils.delay import DelayedTaskExecutor
 from ...utils.logger import logger
 from ..base_page import PageBase
@@ -442,6 +443,19 @@ class SettingsPage(PageBase):
                                 width=100,
                                 data="loop_time_seconds",
                                 on_change=self.on_change,
+                            ),
+                        ),
+                        self.create_setting_row(
+                            self._["recording_strategy"],
+                            ft.Dropdown(
+                                options=[
+                                    ft.dropdown.DropdownOption(key, text=self._[f"strategy_{key}"])
+                                    for key in RECORDING_STRATEGIES
+                                ],
+                                value=self.get_config_value("recording_strategy", "full"),
+                                width=240,
+                                data="recording_strategy",
+                                on_select=self.on_change,
                             ),
                         ),
                         self.create_setting_row(

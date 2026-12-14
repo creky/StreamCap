@@ -5,6 +5,7 @@ from ....core.recording.kuaishou_monitor import KuaishouCooldownError
 from ....models.media.audio_format_model import AudioFormat
 from ....models.media.video_format_model import VideoFormat
 from ....models.media.video_quality_model import VideoQuality
+from ....models.recording.recording_model import RECORDING_STRATEGIES
 from ....utils import utils
 from ....utils.logger import logger
 
@@ -179,6 +180,18 @@ class RecordingDialog:
             filled=False,
             expand=True,
             value=initial_values.get("recording_dir"),
+        )
+
+        strategy_dropdown = ft.Dropdown(
+            label=self._["recording_strategy"],
+            options=[
+                ft.dropdown.DropdownOption(key, text=self._[f"strategy_{key}"])
+                for key in ("inherit", *RECORDING_STRATEGIES)
+            ],
+            value=initial_values.get("recording_strategy", "inherit"),
+            border_radius=5,
+            filled=False,
+            width=500,
         )
 
         async def on_segment_setting_change(e):
@@ -381,6 +394,7 @@ class RecordingDialog:
                                         quality_row,
                                         video_bitrate_field,
                                         recording_dir_field,
+                                        strategy_dropdown,
                                         segment_setting_dropdown,
                                         segment_input,
                                         scheduled_setting_dropdown,
@@ -490,6 +504,7 @@ class RecordingDialog:
                         "title": title,
                         "speed": "X KB/s",
                         "segment_record": segment_input.visible,
+                        "recording_strategy": strategy_dropdown.value,
                         "segment_time": segment_input.value,
                         "monitor_status": initial_values.get("monitor_status", True),
                         "display_title": display_title,

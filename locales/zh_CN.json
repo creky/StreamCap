@@ -157,6 +157,8 @@
     "NOT_RECORDING_SPACE": "磁盘空间不足, 无法录制",
     "LIVE_STATUS_CHECK_ERROR": "直播状态检测错误, 请检查地址是否可正常访问",
     "LIVE_BROADCASTING": "正在直播中",
+    "STRATEGY_PAUSED": "间隔录制暂停中",
+    "STRATEGY_COMPLETE": "本场已录满",
     "not_disk_space_tip": "磁盘存储空间不足, 停止录制 ⚠️",
     "recording_directory_unavailable": "无法访问录制目录 {path}，将在下一轮巡检时重试。",
     "notify": "通知",
@@ -455,6 +457,12 @@
     "update": "版本更新"
   },
   "base": {
+    "recording_strategy": "录制策略",
+    "strategy_inherit": "跟随全局",
+    "strategy_full": "全程录制",
+    "strategy_minutes_30": "录制30分钟",
+    "strategy_minutes_60": "录制1小时",
+    "strategy_hourly": "每小时录制10分钟",
     "confirm": "确认",
     "sure": "确定",
     "cancel": "取消",

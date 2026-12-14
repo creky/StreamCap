@@ -423,6 +423,7 @@ class RecordingCardManager:
                         RecordingStatus.KUAISHOU_QUEUED, RecordingStatus.KUAISHOU_CDP_LOGIN,
                         RecordingStatus.KUAISHOU_PAGE_WAIT, RecordingStatus.KUAISHOU_LIVE_WAIT,
                         RecordingStatus.KUAISHOU_LOGIN_REQUIRED, RecordingStatus.KUAISHOU_TIMEOUT,
+                        RecordingStatus.STRATEGY_PAUSED, RecordingStatus.STRATEGY_COMPLETE,
                     ):
                         message = self._[recording.status_info].format(time=recording.kuaishou_resume_time)
                         await self.app.snack_bar.show_snack_bar(message)

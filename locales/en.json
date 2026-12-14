@@ -157,6 +157,8 @@
     "NOT_RECORDING_SPACE": "Insufficient disk space to record",
     "LIVE_STATUS_CHECK_ERROR": "Live status error, check address accessibility",
     "LIVE_BROADCASTING": "Live Broadcasting",
+    "STRATEGY_PAUSED": "Between recordings",
+    "STRATEGY_COMPLETE": "Recording limit reached",
     "not_disk_space_tip": "Insufficient disk storage space, stop recording ⚠️",
     "recording_directory_unavailable": "Cannot access the recording directory {path}. StreamCap will retry on the next check.",
     "notify": "Notify",
@@ -455,6 +457,12 @@
     "update": "Version Update"
   },
     "base": {
+    "recording_strategy": "Recording strategy",
+    "strategy_inherit": "Use global setting",
+    "strategy_full": "Entire stream",
+    "strategy_minutes_30": "Record 30 minutes",
+    "strategy_minutes_60": "Record 1 hour",
+    "strategy_hourly": "Record 10 minutes per hour",
     "confirm": "Confirm",
     "sure": "OK",
     "cancel": "Cancel",

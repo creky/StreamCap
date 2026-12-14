@@ -586,6 +586,7 @@ class RecordingsPage(PageBase):
             platform, platform_key = get_platform_info(recording.url)
             recording.fill_missing_identity(recording_info)
             recording.kuaishou_profile_url = recording_info.get("kuaishou_profile_url")
+            recording.recording_strategy = recording_info.get("recording_strategy", "inherit")
             if platform and platform_key:
                 recording.platform = platform
                 recording.platform_key = platform_key

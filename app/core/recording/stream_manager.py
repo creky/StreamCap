@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,7 @@ from ..platforms import platform_handlers
 from ..platforms.platform_handlers import StreamData
 from ..runtime.process_manager import BackgroundService
 from .output_paths import recording_output_files, reserve_output_stem
+from .recording_strategy import RecordingStrategy
 
 T = TypeVar("T")
 
@@ -37,6 +39,7 @@ class LiveStreamRecorder:
         self.services = services
         self.settings = services.settings_config
         self.recording = recording
+        self.strategy = RecordingStrategy(self)
         self.recording_info = recording_info
         self.subprocess_start_info = services.subprocess_start_up_info
         self.should_stop = False  # manually stopped
@@ -357,7 +360,8 @@ class LiveStreamRecorder:
                 self.save_format = "flv"
                 self.recording.record_format = self.save_format
                 self.segment_record = False
-                self.recording.segment_record = False
+                if not self.strategy.hourly:
+                    self.recording.segment_record = False
                 return self.save_format, True
 
             elif self.save_format == "flv":
@@ -530,6 +534,8 @@ class LiveStreamRecorder:
             self.recording.force_stop = False
             return
         self.save_format, use_direct_download = self._get_record_format(stream_info)
+        if self.strategy.hourly:
+            self.segment_record = False
         requested_save_format = self.save_format
         self.uses_temporary_ts_capture = False
         self.segment_conversion_tasks.clear()
@@ -577,9 +583,13 @@ class LiveStreamRecorder:
         )
         formats = {self.save_format, target or self.save_format}
         with ExitStack() as resources:
-            stem = resources.enter_context(reserve_output_stem(preferred, formats, self.segment_record))
+            stem = preferred
+            if not self.strategy.hourly:
+                stem = resources.enter_context(reserve_output_stem(preferred, formats, self.segment_record))
             suffix = "_%03d." if self.segment_record else "."
             save_path = stem.as_posix() + suffix + self.save_format
+            if self.strategy.limit:
+                save_path = await self.strategy.begin(save_path, preferred, target)
             self.recording.recording_dir = str(preferred.parent)
             logger.info(f"Save Path: {save_path}")
             if record_url:
@@ -618,13 +628,15 @@ class LiveStreamRecorder:
                     video_bitrate=self.video_bitrate,
                 )
                 ffmpeg_command = ffmpeg_builder.build_command()
+                if self.strategy.limit:
+                    ffmpeg_command[-1:-1] = ["-t", str(self.strategy.limit), "-progress", "pipe:1"]
                 capture = self.start_ffmpeg(
                     stream_info.anchor_name,
                     self.live_url,
                     record_url,
                     ffmpeg_command,
                     self.save_format,
-                    target,
+                    None if self.strategy.hourly else target,
                     self.user_config.get("custom_script_command"),
                 )
             task = asyncio.create_task(capture)
@@ -690,6 +702,7 @@ class LiveStreamRecorder:
         self.services.recording_manager.register_runtime_task(runtime_task)
         process = None
         stderr_task = None
+        progress_task = None
 
         try:
             save_file_path = ffmpeg_command[-1]
@@ -706,11 +719,13 @@ class LiveStreamRecorder:
             process = await asyncio.create_subprocess_exec(
                 *ffmpeg_command,
                 stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE if self.strategy.limit else asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
                 startupinfo=self.subprocess_start_info,
             )
             stderr_task = asyncio.create_task(self._capture_stream_tail(process.stderr))
+            if self.strategy.limit:
+                progress_task = asyncio.create_task(self._capture_stream_tail(process.stdout))
 
             self.services.process_manager.add_process(process)
             self.recording.status_info = RecordingStatus.RECORDING
@@ -753,7 +768,8 @@ class LiveStreamRecorder:
                     or not self.services.recording_enabled
                 ):
                     logger.info(f"Preparing to End Recording: {live_url}")
-                    await self.remove_active_recorder()
+                    if not self.strategy.limit:
+                        await self.remove_active_recorder()
                     self.recording.is_recording = False
                     try:
                         if os.name == "nt":
@@ -782,7 +798,8 @@ class LiveStreamRecorder:
 
                 if process.returncode is not None:
                     logger.info(f"Exit loop recording (normal 0 | abnormal 1): code={process.returncode}, {live_url}")
-                    await self.remove_active_recorder()
+                    if not self.strategy.limit:
+                        await self.remove_active_recorder()
                     self.recording.is_recording = False
                     break
 
@@ -793,6 +810,11 @@ class LiveStreamRecorder:
             return_code = process.returncode
             safe_return_codes = {0, 255}
             valid_output = self._cleanup_invalid_output_files(save_file_path)
+            if progress_task:
+                readings = re.findall(rb"out_time_us=(\d+)", await progress_task)
+                seconds = int(readings[-1]) / 1_000_000 if readings else last_output_at - self.recording_start_time
+                await self.strategy.finish(seconds if valid_output else 0)
+                await self.remove_active_recorder()
 
             if return_code not in safe_return_codes:
                 error_output = stderr.decode(errors="replace").strip()
@@ -802,7 +824,7 @@ class LiveStreamRecorder:
                     self._handle_recording_error(record_name, self._["record_stream_error"])
 
             if return_code in safe_return_codes:
-                if not self.recording.is_recording:
+                if not self.strategy.limit and not self.recording.is_recording:
                     await self._handle_recording_finished(
                         record_name, stalled=stalled_recording, valid_output=valid_output
                     )
@@ -811,9 +833,11 @@ class LiveStreamRecorder:
                     self.recording.status_info = RecordingStatus.NOT_RECORDING_SPACE
                     self.services.run_coro(self.stop_recording_notify())
 
-                if not self.recording.manually_stopped:
+                if not self.recording.manually_stopped and not self.strategy.limit:
                     await self.recheck_live_status()
 
+                if self.strategy.hourly:
+                    return True
                 if not valid_output:
                     logger.warning(f"Discarded invalid recording output: {save_file_path}")
                     return True
@@ -861,6 +885,8 @@ class LiveStreamRecorder:
                     pass
             if stderr_task is not None:
                 await asyncio.gather(stderr_task, return_exceptions=True)
+            if progress_task is not None:
+                await asyncio.gather(progress_task, return_exceptions=True)
             if self.segment_conversion_tasks:
                 await self._drain_output_conversion_tasks(wait_for_all=True)
             self.services.recording_manager.unregister_runtime_task(runtime_task)
@@ -1184,9 +1210,11 @@ class LiveStreamRecorder:
                     or self.recording.paused_today
                     or self.recording.force_stop
                     or not self.services.recording_enabled
+                    or (self.strategy.limit and time.time() - self.recording_start_time >= self.strategy.limit)
                 ):
                     logger.info(f"Prepare to end direct download: {live_url}")
-                    await self.remove_active_recorder()
+                    if not self.strategy.limit:
+                        await self.remove_active_recorder()
                     self.recording.is_recording = False
                     await self.direct_downloader.stop_download()
                     self.recording.force_stop = False
@@ -1197,11 +1225,14 @@ class LiveStreamRecorder:
                 if self.direct_downloader.download_task and self.direct_downloader.download_task.done():
                     break
 
-            await self.remove_active_recorder()
             self.recording.is_recording = False
             valid_output = self.direct_downloader.created_output and self._cleanup_invalid_output_files(save_file_path)
+            if self.strategy.limit:
+                seconds = self.direct_downloader.last_chunk_time - self.direct_downloader.start_time
+                await self.strategy.finish(seconds if valid_output else 0)
+            await self.remove_active_recorder()
 
-            if not self.recording.is_recording:
+            if not self.strategy.limit:
                 await self._handle_recording_finished(
                     record_name,
                     stalled=stalled_recording,
@@ -1214,7 +1245,10 @@ class LiveStreamRecorder:
                 self.recording.status_info = RecordingStatus.NOT_RECORDING_SPACE
                 self.services.run_coro(self.stop_recording_notify())
 
-            await self.recheck_live_status()
+            if self.strategy.hourly:
+                return True
+            if not self.strategy.limit:
+                await self.recheck_live_status()
 
             if not valid_output:
                 logger.warning(f"Discarded invalid direct download output: {save_file_path}")
