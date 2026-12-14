@@ -142,14 +142,15 @@ class _RoomTab:
 class KuaishouBrowser:
     def __init__(self, on_login: Callable[[bool], None]):
         self.on_login = on_login
-        self._start_lock = asyncio.Lock()
+        self._browser_lock = asyncio.Lock()
+        self._active_fetches = 0
         self._process = None
         self._endpoint = None
         self._login_task = None
         self._closing = False
 
     async def _start(self):
-        async with self._start_lock:
+        async with self._browser_lock:
             if self._closing:
                 return None
             if self._process and self._process.poll() is None:
@@ -204,8 +205,11 @@ class KuaishouBrowser:
         except (OSError, RuntimeError, WebSocketException) as exc:
             logger.info("[快手] Chrome 登录窗口已关闭或连接中断 {}", type(exc).__name__)
         finally:
-            await tab.close()
-            self._login_task = None
+            try:
+                await tab.close()
+            finally:
+                self._login_task = None
+                await asyncio.shield(self._close_browser())
             if signed_in and not self._closing:
                 self.on_login(True)
 
@@ -216,6 +220,7 @@ class KuaishouBrowser:
             return {"room_status": "cdp_login"}
         url = f"https://live.kuaishou.com/u/{key}"
         tab = None
+        self._active_fetches += 1
         try:
             endpoint = await self._start()
             if not endpoint:
@@ -261,8 +266,31 @@ class KuaishouBrowser:
             logger.warning("[快手] 主播={} Chrome 取流不可用 {}，尝试电脑网页", key, type(exc).__name__)
             return None
         finally:
-            if tab:
-                await tab.close()
+            try:
+                if tab:
+                    await tab.close()
+            finally:
+                self._active_fetches -= 1
+                await asyncio.shield(self._close_browser())
+
+    async def _close_browser(self):
+        async with self._browser_lock:
+            if not self._closing and (self._active_fetches or self._login_task):
+                return
+            process = self._process
+            if not process or process.poll() is not None:
+                return
+            if self._endpoint:
+                with suppress(OSError, WebSocketException):
+                    async with connect(self._endpoint, proxy=None, open_timeout=2, close_timeout=1) as ws:
+                        await ws.send(json.dumps({"id": 1, "method": "Browser.close"}))
+            try:
+                await asyncio.to_thread(process.wait, 5)
+            except subprocess.TimeoutExpired:
+                logger.warning("[快手] 专用 Chrome 退出超时，尝试终止该进程")
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    process.terminate()
+                    await asyncio.to_thread(process.wait, 2)
 
     async def close(self):
         self._closing = True
@@ -270,11 +298,4 @@ class KuaishouBrowser:
             self._login_task.cancel()
             with suppress(asyncio.CancelledError):
                 await self._login_task
-        async with self._start_lock:
-            if not self._endpoint or self._process.poll() is not None:
-                return
-            with suppress(OSError, WebSocketException, TimeoutError):
-                async with connect(self._endpoint, proxy=None, open_timeout=2, close_timeout=1) as ws:
-                    await ws.send(json.dumps({"id": 1, "method": "Browser.close"}))
-            with suppress(subprocess.TimeoutExpired):
-                await asyncio.to_thread(self._process.wait, 5)
+        await self._close_browser()
