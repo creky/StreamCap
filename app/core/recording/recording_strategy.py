@@ -5,6 +5,7 @@ import time
 from contextlib import suppress
 from datetime import timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from ...models.recording.recording_status_model import RecordingStatus
@@ -13,6 +14,9 @@ from .output_paths import recording_output_files, reserve_output_stem
 
 LIMITS = {"minutes_30": 1800, "minutes_60": 3600, "hourly": 600}
 PART_NAME = re.compile(r"\.streamcap-[a-f0-9]{32}(?:_[0-9]+)?\.[a-z0-9]+")
+# Carry the correction across packets, shifting PTS and DTS equally to preserve B-frame ordering.
+DTS_SHIFT = "if(eq(N,0),0,PREV_OUTDTS-if(lte(DTS,PREV_INDTS),DTS-max(1,DURATION),PREV_INDTS))"
+CORRECT_TIMESTAMPS = f"setts=pts='PTS+{DTS_SHIFT}':dts='DTS+{DTS_SHIFT}'"
 
 
 class RecordingStrategy:
@@ -23,18 +27,20 @@ class RecordingStrategy:
         self.state = self.recording.strategy_state
         self.limit = None
         self.hourly = False
+        self.mode = self.effective_mode()
+
+    def effective_mode(self):
+        mode = self.recording.recording_strategy
+        return self.recorder.user_config.get("recording_strategy", "full") if mode == "inherit" else mode
 
     async def _save(self):
         if not await self.manager.persist_recordings():
             raise OSError("Cannot save recording progress")
 
-    async def prepare(self, live):
+    async def prepare(self, live, *, restart=False):
         rec = self.recording
-        mode = rec.recording_strategy
-        if mode == "inherit":
-            mode = self.recorder.user_config.get("recording_strategy", "full")
-        if not live or rec.only_notify_no_record:
-            mode = "full"
+        mode = self.mode if live else "full"
+        restart = restart and live and not rec.only_notify_no_record
         state = self.state
         if current := state.get("current"):
             # Only an interrupted process leaves a capture without a final progress reading.
@@ -42,17 +48,29 @@ class RecordingStrategy:
             last_write = max((os.path.getmtime(f) for f in files), default=0)
             await self._commit(max(0, last_write - current["started"]))
 
-        if state and (mode != state["mode"] or rec.url != state["url"]):
+        # Only a manual start grants a fresh time budget within the same broadcast.
+        elapsed = 0
+        if not restart and state:
+            elapsed = state.get("total", state["elapsed"]) if rec.url == state["url"] else 0
+        elif not restart and rec.is_live:
+            elapsed = rec.cumulative_duration.total_seconds()
+        if state and (restart or mode != state["mode"] or rec.url != state["url"]):
             await self._merge(final=True)
             state.clear()
             self.manager.cancel_strategy_check(rec)
             await self._save()
-        if mode not in LIMITS:
+        rec.cumulative_duration = timedelta(seconds=elapsed if live else 0)
+        if mode not in LIMITS or rec.only_notify_no_record:
             return True
 
         self.hourly = mode == "hourly"
         if not state:
-            state.update(mode=mode, url=rec.url, elapsed=0, start=time.time())
+            offset = elapsed % 3600 if self.hourly else 0
+            state.update(mode=mode, url=rec.url, elapsed=offset if self.hourly else elapsed, start=time.time() - offset)
+            if self.hourly:
+                state["total"] = elapsed
+            if elapsed:
+                await self._save()
         if self.hourly:
             await self._merge()
             now = time.time()
@@ -77,6 +95,7 @@ class RecordingStrategy:
             fmt = target or self.recorder.save_format
             if self.state.get("parts") and (
                 fmt != self.state["format"] or size != self.state["size"]
+                or preferred.absolute().parent != Path(self.state["preferred"]).parent
                 or self.recorder.save_format != self.state["capture"]
             ):
                 await self._merge(final=True)
@@ -94,6 +113,8 @@ class RecordingStrategy:
         current = self.state.pop("current")
         duration = min(duration, current["limit"])
         if duration > 0:
+            if self.state["mode"] == "hourly":
+                self.state["total"] = self.state.get("total", self.state["elapsed"]) + duration
             self.state["elapsed"] += duration
             if self.state["mode"] == "hourly":
                 self.state.setdefault("parts", []).append({"path": current["path"], "seconds": duration})
@@ -104,11 +125,11 @@ class RecordingStrategy:
         if self.limit - duration < 1 and duration > 0:
             duration = self.limit
         await self._commit(duration)
-        rec.last_duration = timedelta(seconds=self.state["elapsed"])
+        rec.last_duration = timedelta(seconds=self.state.get("total", self.state["elapsed"]))
         if self.hourly and self.recorder.services.recording_enabled:
-            await self._merge()
+            await self._merge(final=self.recorder.recheck_after_edit)
         if self.recorder.should_stop or not rec.monitor_status or rec.paused_today:
-            return
+            return min(self.limit, duration)
         if duration >= self.limit:
             rec.status_info = RecordingStatus.STRATEGY_PAUSED if self.hourly else RecordingStatus.STRATEGY_COMPLETE
         else:
@@ -117,6 +138,7 @@ class RecordingStrategy:
                 self.manager.schedule_strategy_check(rec, time.time() + 2)
         self.recorder.services.broadcast_card_update(rec)
         self.recorder.services.broadcast_pubsub("update", rec)
+        return min(self.limit, duration)
 
     async def _merge(self, final=False):
         state = self.state
@@ -129,54 +151,51 @@ class RecordingStrategy:
             return
 
         preferred = Path(state["preferred"])
-        preferred.parent.mkdir(parents=True, exist_ok=True)
         fmt = state["format"]
         paths = [Path(p["path"]) for p in parts]
-        if not all(PART_NAME.fullmatch(p.name) and p.is_file() for p in paths):
-            raise OSError("Missing interval recording part")
-        manifest = []
-        for path in paths:
-            escaped = path.as_posix().replace("'", "'\\''")
-            manifest.append(f"file 'file:{escaped}'")
         split = bool(size and total > size)
         # A carried segment must have the same time base as the next capture.
         container = state["capture"] if split else fmt
-        prefix = preferred.parent / f".streamcap-{uuid4().hex}"
-        output = str(prefix) + ("_%03d" if split else "") + "." + container
-        cmd = [
-            "ffmpeg", "-n", "-v", "error", "-xerror", "-protocol_whitelist", "pipe,file",
-            "-f", "concat", "-safe", "0", "-i", "pipe:0", "-map", "0", "-c", "copy",
-        ]
-        if split:
-            cmd.extend(["-f", "segment", "-segment_time", str(size), "-reset_timestamps", "1"])
-            output_arg = str(prefix).replace("%", "%%") + "_%03d." + container
-        else:
-            output_arg = output
-        duration = await self._run_ffmpeg([*cmd, output_arg], ("\n".join(manifest) + "\n").encode())
-        outputs = [Path(p) for p in recording_output_files(output, split)]
-        if not outputs or duration < total - max(2, len(parts)) or any(not p.stat().st_size for p in outputs):
-            raise OSError("Incomplete interval merge, keeping source files")
-
-        # Keep only the unfinished file when a ten-minute sample crosses a file boundary.
         pending = []
-        if split and not final and total % size and len(outputs) > int(total // size):
-            pending.append({"path": str(outputs.pop()), "seconds": total % size})
-        if container != fmt:
-            converted = []
-            for path in outputs:
-                dest = path.with_suffix("." + fmt)
-                await self._run_ffmpeg(self.recorder._build_conversion_command(str(path), fmt, str(dest)))
-                if not dest.stat().st_size:
-                    raise OSError("Empty interval conversion")
-                converted.append(dest)
-            paths.extend(outputs)
-            outputs = converted
         saved = []
-        for path in outputs:
-            with reserve_output_stem(preferred, {fmt}, False) as stem:
-                dest = Path(f"{stem}.{fmt}")
-                path.rename(dest)
-                saved.append(dest)
+        try:
+            if not all(PART_NAME.fullmatch(p.name) and p.is_file() for p in paths):
+                raise OSError("Missing interval recording part")
+            preferred.parent.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(dir=preferred.parent, prefix=".streamcap-") as work:
+                outputs = await merge_parts(
+                    self.recorder.services, paths, work, container, total, size if split else 0
+                )
+
+                # Carry the unfinished segment in the original capture format.
+                tail = outputs.pop() if split and not final and total % size and len(outputs) > total // size else None
+                if container != fmt:
+                    for index, path in enumerate(outputs):
+                        dest = path.with_suffix("." + fmt)
+                        command = self.recorder._build_conversion_command(str(path), fmt, str(dest))
+                        await run_ffmpeg(self.recorder.services, command)
+                        if not dest.stat().st_size:
+                            raise OSError("Empty interval conversion")
+                        outputs[index] = dest
+                for path in outputs:
+                    with reserve_output_stem(preferred, {fmt}, False) as stem:
+                        dest = Path(f"{stem}.{fmt}")
+                        path.rename(dest)
+                        saved.append(dest)
+                if tail:
+                    dest = preferred.parent / f".streamcap-{uuid4().hex}.{container}"
+                    tail.rename(dest)
+                    pending.append({"path": str(dest), "seconds": total % size})
+        except (OSError, ValueError) as exc:
+            # Keep the originals, but do not let this batch block future checks or join the next recording.
+            logger.error("Interval merge failed: {}. Retaining original parts: {}", exc, paths)
+            self.manager.log.add(self.recording, "error", "merge_failed")
+            state["parts"] = []
+            await self._save()
+            self.recorder.services.broadcast_snack(
+                self.manager._["interval_merge_failed"].format(name=self.recording.streamer_name), duration=5000
+            )
+            return
         state["parts"] = pending
         await self._save()
         for path in paths:
@@ -189,21 +208,56 @@ class RecordingStrategy:
                     config["custom_script_command"], self.recording.streamer_name, str(path), fmt, False, fmt == "mp4"
                 )
 
-    async def _run_ffmpeg(self, command, manifest=None):
-        process = await asyncio.create_subprocess_exec(
-            command[0], "-nostdin", "-progress", "pipe:1", *command[1:],
-            stdin=asyncio.subprocess.PIPE if manifest else asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE, startupinfo=self.recorder.subprocess_start_info,
-        )
-        self.recorder.services.process_manager.add_process(process)
-        try:
-            progress, errors = await process.communicate(manifest)
-        finally:
-            if process.returncode is None:
+
+async def merge_parts(services, paths, work, container, total, size=0):
+    lines = []
+    for path in paths:
+        escaped = path.as_posix().replace("'", "'\\''")
+        lines.append(f"file 'file:{escaped}'")
+    manifest = ("\n".join(lines) + "\n").encode()
+    cmd = [
+        "ffmpeg", "-n", "-v", "error", "-xerror", "-protocol_whitelist", "pipe,file",
+        "-f", "concat", "-safe", "0", "-i", "pipe:0", "-map", "0", "-c", "copy",
+    ]
+    if size:
+        cmd.extend(["-f", "segment", "-segment_time", str(size), "-reset_timestamps", "1"])
+    # Keep incomplete segments from the first attempt out of the corrected output.
+    for attempt in ("strict", "corrected"):
+        prefix = str(Path(work) / attempt)
+        suffix = ("_%03d." if size else ".") + container
+        output_arg = (prefix.replace("%", "%%") if size else prefix) + suffix
+        result = await run_ffmpeg(services, [*cmd, output_arg], manifest, retry_dts=attempt == "strict")
+        if result is not None:
+            duration, _, _ = result
+            break
+        logger.warning("Interval merge: non-monotonic DTS, retrying with timestamp correction")
+        cmd.extend(["-bsf:v", CORRECT_TIMESTAMPS, "-bsf:a", CORRECT_TIMESTAMPS])
+
+    outputs = [Path(p) for p in recording_output_files(prefix + suffix, bool(size))]
+    if not outputs or duration < total - max(2, len(paths)) or any(not p.stat().st_size for p in outputs):
+        raise OSError("Incomplete interval merge")
+    return outputs
+
+
+async def run_ffmpeg(services, command, manifest=None, *, retry_dts=False):
+    process = await asyncio.create_subprocess_exec(
+        command[0], "-nostdin", "-progress", "pipe:1", *command[1:],
+        stdin=asyncio.subprocess.PIPE if manifest else asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE, startupinfo=services.subprocess_start_up_info,
+    )
+    services.process_manager.add_process(process)
+    try:
+        progress, errors = await process.communicate(manifest)
+    finally:
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
                 process.kill()
-                await process.wait()
-        readings = re.findall(rb"out_time_us=(\d+)", progress)
-        if process.returncode or not readings:
-            logger.error("Interval merge failed, keeping source files: {}", errors.decode(errors="replace")[-500:])
-            raise OSError("Interval merge failed")
-        return int(readings[-1]) / 1_000_000
+            await process.wait()
+        with suppress(ValueError):
+            services.process_manager.ffmpeg_processes.remove(process)
+    readings = re.findall(rb"out_time_us=(\d+)", progress)
+    if retry_dts and process.returncode and b"Non-monotonic DTS" in errors:
+        return None
+    if process.returncode or not readings:
+        raise OSError(f"FFmpeg exit={process.returncode}: {errors.decode(errors='replace')[-500:]}")
+    return int(readings[-1]) / 1_000_000, progress, errors

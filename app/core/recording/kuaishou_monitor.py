@@ -5,7 +5,6 @@ from functools import partial
 from urllib.parse import urlsplit
 
 from ...models.recording.recording_status_model import RecordingStatus
-from ...utils import utils
 from ...utils.logger import logger
 from ..platforms.kuaishou import (
     KuaishouLoginError,
@@ -34,6 +33,7 @@ class KuaishouMonitor:
         self.backoff = 0
         self.wakeup = None
         self.desktop_room_waits = {}
+        self.room_wakeups = {}
         self.last_desktop_limit = None
         self.desktop_retry_at = 0.0
         self.desktop_probing = False
@@ -58,9 +58,12 @@ class KuaishouMonitor:
         for rec in self.manager.recordings:
             if not rec.monitor_status or rec.paused_today or rec.is_recording or rec.stopping_in_progress:
                 continue
-            if rec.scheduled_recording and rec.scheduled_time_range is not None:
-                if not any(utils.is_current_time_within_range(slot) for slot in rec.scheduled_time_range):
-                    continue
+            if (
+                rec.scheduled_time_range is not None
+                and not self.manager.in_schedule(rec)
+                and not rec.has_pending_recording
+            ):
+                continue
             if urlsplit(rec.live_url or rec.url).hostname in {"live.kuaishou.com", "v.kuaishou.com"}:
                 yield rec
 
@@ -201,9 +204,12 @@ class KuaishouMonitor:
         now = loop.time()
         if now < self.retry_at:
             return {"room_status": "cooldown"}
-        self.desktop_room_waits = {k: deadline for k, deadline in self.desktop_room_waits.items() if deadline > now}
-        if self.desktop_probing or now < self.desktop_retry_at or key in self.desktop_room_waits:
-            return {"room_status": "page_wait"}
+        self.desktop_room_waits = {k: wait for k, wait in self.desktop_room_waits.items() if wait[0] > now}
+        if self.desktop_probing or now < self.desktop_retry_at:
+            return {"room_status": "room_limited", "retry_at": self.desktop_retry_at}
+        if key in self.desktop_room_waits:
+            deadline, status = self.desktop_room_waits[key]
+            return {"room_status": status, "retry_at": deadline}
         probing = bool(self.desktop_retry_at)
         interval = max(1, self.manager.loop_time_seconds)
         if probing:
@@ -212,22 +218,37 @@ class KuaishouMonitor:
             logger.info("[快手] 主播={} 电脑入口暂停到期，开始单房间探测", key)
         try:
             data = None
+            browser_timeout = False
             if self.manager.services.backend_loop is None:
-                data = await self.browser.fetch(key)
+                try:
+                    data = await self.browser.fetch(key)
+                except TimeoutError:
+                    browser_timeout = True
+                    logger.warning("[快手] 主播={} Chrome 取流超时，尝试电脑网页", key)
             if data is None:
-                data = await fetch()
+                try:
+                    data = await fetch()
+                except KuaishouPageError:
+                    if not browser_timeout:
+                        raise
+                    data = {"room_status": "timeout"}
+                if browser_timeout and data.get("room_status") == "pending":
+                    data = {"room_status": "timeout"}
         except KuaishouRoomRetryError as exc:
             now = loop.time()
-            self.desktop_room_waits[key] = max(now + 1, room_due)
+            deadline = max(now + 1, room_due)
+            status = "room_limited" if exc.frequent else "page_wait"
+            self.desktop_room_waits[key] = (deadline, status)
             previous = self.last_desktop_limit
             if exc.frequent:
                 self.last_desktop_limit = (key, now)
             if probing or (exc.frequent and previous and previous[0] != key and now - previous[1] < interval):
                 self.desktop_retry_at = now + interval
+                deadline = self.desktop_retry_at
                 self.last_desktop_limit = None
                 self.desktop_room_waits.clear()
                 logger.warning("[快手] 主播={} 电脑入口暂停{}秒，已有手机主页继续按原间隔检测", key, interval)
-            return {"room_status": "page_wait"}
+            return {"room_status": status, "retry_at": deadline}
         finally:
             if probing:
                 self.desktop_probing = False
@@ -246,7 +267,7 @@ class KuaishouMonitor:
         self.recent = {k: entry for k, entry in self.recent.items() if entry[0] > loop.time()}
         if not self.backoff and key in self.recent:
             data = self.recent[key][1]
-            if not priority or data.get("is_live"):
+            if not priority or data.get("is_live") or data.get("retry_at"):
                 return data
         next_check = recording.next_detection_at(self.manager.loop_time_seconds)
         room_due = loop.time() + (next_check - datetime.now()).total_seconds()
@@ -306,10 +327,21 @@ class KuaishouMonitor:
             logger.info("[快手] 主播={} 探测完成，恢复并发检测", key)
         if loop.time() < self.retry_at and not data.get("is_live"):
             return {"room_status": "cooldown"}
+        wakeup = self.room_wakeups.pop(key, None)
+        if wakeup:
+            wakeup.cancel()
+        if deadline := data.get("retry_at"):
+            def retry_room():
+                self.room_wakeups.pop(key, None)
+                if loop.time() < self.retry_at or not self.manager.services.recording_enabled:
+                    return
+                for rec in self.targets():
+                    if self.room_key(rec) == key:
+                        self.manager.services.run_coro(self.manager.check_if_live(rec))
+
+            self.room_wakeups[key] = loop.call_at(deadline, retry_room)
         if data.get("room_status") == "cdp_login":
             return data
-        expires = room_due if data.get("room_status") == "page_wait" else (
-            loop.time() + min(5, self.manager.loop_time_seconds)
-        )
+        expires = data.get("retry_at") or loop.time() + min(5, self.manager.loop_time_seconds)
         self.recent[key] = (expires, data)
         return data

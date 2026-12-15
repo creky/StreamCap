@@ -35,6 +35,7 @@ class DirectStreamDownloader:
         self.start_time = None
         self.last_chunk_time = None
         self.read_timeout = 45.0
+        self.failure = None
 
     async def start_download(self) -> bool:
         self.start_time = time.time()
@@ -65,6 +66,7 @@ class DirectStreamDownloader:
                 async with client.stream("GET", self.record_url) as response:
                     # Accept 2xx status codes (200, 201, 206, etc.)
                     if not (200 <= response.status_code < 300):
+                        self.failure = f"HTTP {response.status_code}"
                         logger.error(f"Request Stream Failed, Status Code: {response.status_code}")
                         return
 
@@ -95,7 +97,9 @@ class DirectStreamDownloader:
 
         except asyncio.CancelledError:
             logger.info(f"Download Task Canceled: {self.record_url}")
-        except httpx.ReadTimeout:
+        except httpx.ReadTimeout as exc:
+            self.failure = exc
             logger.warning(f"Download stalled or stream ended due to read timeout: {self.record_url}")
         except Exception as e:
+            self.failure = e
             logger.error(f"Download Error: {e}")

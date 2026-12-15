@@ -88,6 +88,7 @@ class RecordingDialog:
 
         url_field = ft.TextField(
             label=self._["input_live_link"],
+            read_only=bool(self.recording and self.app.record_manager.link_locked(self.recording)),
             hint_text=self._["example"] + "：https://www.example.com/xxxxxx",
             border_radius=5,
             filled=False,
@@ -95,6 +96,7 @@ class RecordingDialog:
             value=initial_values.get("url"),
             on_change=on_url_change,
         )
+        self.url_field = url_field
 
         streamer_name_field = ft.TextField(
             label=self._["input_anchor_name"],
@@ -238,6 +240,12 @@ class RecordingDialog:
 
         hour_values = str(monitor_hours).split(",")
         hour_values = (hour_values + [""] * time_slots)[:time_slots]
+        if self.recording:
+            initial_values.update(
+                record_format=default_record_format,
+                scheduled_start_time=",".join(time_values),
+                monitor_hours=",".join(hour_values),
+            )
 
         def create_time_picker_handler(index):
             async def pick_time(_):
@@ -370,6 +378,30 @@ class RecordingDialog:
             hint_text=hint_text_dict.get(self.app.language_code, hint_text_dict["zh_CN"]),
         )
 
+        single_input = ft.Container(
+            content=ft.Column(
+                [
+                    ft.Container(margin=ft.Margin.only(top=10)),
+                    url_field,
+                    streamer_name_field,
+                    format_row,
+                    quality_row,
+                    video_bitrate_field,
+                    recording_dir_field,
+                    strategy_dropdown,
+                    segment_setting_dropdown,
+                    segment_input,
+                    scheduled_setting_dropdown,
+                    *time_rows,
+                    message_push_dropdown,
+                    no_record_dropdown,
+                ],
+                tight=True,
+                spacing=10,
+                scroll=ft.ScrollMode.AUTO,
+            ),
+            height=500 if self.recording else None,
+        )
         tabs = ft.Tabs(
             selected_index=0,
             on_change=on_url_change,
@@ -384,29 +416,7 @@ class RecordingDialog:
                     ),
                     ft.TabBarView(
                         controls=[
-                            ft.Container(
-                                content=ft.Column(
-                                    [
-                                        ft.Container(margin=ft.Margin.only(top=10)),
-                                        url_field,
-                                        streamer_name_field,
-                                        format_row,
-                                        quality_row,
-                                        video_bitrate_field,
-                                        recording_dir_field,
-                                        strategy_dropdown,
-                                        segment_setting_dropdown,
-                                        segment_input,
-                                        scheduled_setting_dropdown,
-                                        *time_rows,
-                                        message_push_dropdown,
-                                        no_record_dropdown,
-                                    ],
-                                    tight=True,
-                                    spacing=10,
-                                    scroll=ft.ScrollMode.AUTO,
-                                )
-                            ),
+                            single_input,
                             ft.Container(content=batch_input, margin=ft.Margin.only(top=15)),
                         ],
                         expand=True,
@@ -448,11 +458,41 @@ class RecordingDialog:
             return url, profile_url
 
         async def submit_recordings_info(event, recordings_info):
-            if self.recording:
-                await close_dialog(event)
-                await self.on_confirm_callback(recordings_info)
-            else:
+            if not self.recording:
                 await self.on_confirm_callback(recordings_info, on_saved=lambda: close_dialog(event))
+                return
+
+            info = recordings_info[0]
+            changes = {
+                key: info[key]
+                for key in (
+                    "quality", "video_bitrate", "record_format", "segment_record",
+                    "segment_time", "recording_strategy", "scheduled_recording", "scheduled_start_time",
+                    "monitor_hours", "recording_dir", "enabled_message_push", "only_notify_no_record",
+                    "flv_use_direct_download",
+                )
+                if str(info[key] or "") != str(initial_values.get(key) or "")
+            }
+            name = (streamer_name_field.value or "").strip()
+            if name != (initial_values["streamer_name"] or ""):
+                changes.update(streamer_name=info["streamer_name"], custom_name=bool(name))
+            if "recording_dir" in changes:
+                changes["custom_dir"] = bool(info["recording_dir"])
+            if info["url"] != initial_values["url"]:
+                changes.update(
+                    url=info["url"], live_url=info.get("live_url"), kuaishou_profile_url=info["kuaishou_profile_url"]
+                )
+
+            error = await self.app.record_manager.update_recording_card(self.recording, changes)
+            if error == "recording_link_locked":
+                url_field.value = self.recording.url
+                url_field.read_only = True
+                url_field.error_text = self._[error]
+                url_field.update()
+            elif error:
+                await self.app.snack_bar.show_snack_bar(self._[error], bgcolor=ft.Colors.ERROR)
+            else:
+                await close_dialog(event)
 
         async def submit(e):
 
@@ -473,19 +513,20 @@ class RecordingDialog:
 
                 quality_info = self._[quality_dropdown.value]
 
-                if not streamer_name_field.value:
-                    anchor_name = self._["live_room"]
-                    title = f"{anchor_name} - {quality_info}"
-                else:
-                    anchor_name = streamer_name_field.value.strip()
-                    title = f"{anchor_name} - {quality_info}"
+                anchor_name = (streamer_name_field.value or "").strip() or self._["live_room"]
+                title = f"{anchor_name} - {quality_info}"
 
                 display_title = title
                 rec_id = self.recording.rec_id if self.recording else None
-                url = utils.extract_url(url_field.value or "")
+                url = url_field.value or ""
+                if url != initial_values.get("url"):
+                    url = utils.extract_url(url)
                 if not url:
                     return
-                prepared = await prepare_recording_url(url)
+                if self.recording and url == initial_values["url"]:
+                    prepared = url, initial_values.get("kuaishou_profile_url")
+                else:
+                    prepared = await prepare_recording_url(url)
                 if not prepared or not dialog.open:
                     return
                 live_url, profile_url = prepared
@@ -511,7 +552,7 @@ class RecordingDialog:
                         "scheduled_recording": scheduled_setting_dropdown.value == "true",
                         "scheduled_start_time": ",".join([str(i.value) for i in time_inputs]),
                         "monitor_hours": ",".join([str(i.value) for i in hour_inputs]),
-                        "recording_dir": recording_dir_field.value,
+                        "recording_dir": (recording_dir_field.value or "").strip() or None,
                         "enabled_message_push": message_push_dropdown.value == "true",
                         "only_notify_no_record": no_record_dropdown.value == "true",
                         "flv_use_direct_download": flv_use_direct_download_dropdown.value == "true",
@@ -574,6 +615,7 @@ class RecordingDialog:
 
         async def on_dismiss(_):
             self.app.active_recording_dialog = None
+            self.url_field = None
 
         close_button = ft.IconButton(
             icon=ft.Icons.CLOSE, icon_color=ft.Colors.PRIMARY, tooltip=self._["close"], on_click=close_dialog
@@ -592,7 +634,7 @@ class RecordingDialog:
                 alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                 width=500,
             ),
-            content=tabs,
+            content=single_input if self.recording else tabs,
             actions=[
                 ft.TextButton(content=self._["cancel"], on_click=close_dialog),
                 ft.TextButton(content=self._["sure"], on_click=on_confirm, disabled=self.recording is None),
@@ -602,7 +644,7 @@ class RecordingDialog:
         )
 
         self.page.show_dialog(dialog)
-        self.app.active_recording_dialog = dialog
+        self.app.active_recording_dialog = self
 
 
 class RecordingConfig:

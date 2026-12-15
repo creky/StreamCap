@@ -27,6 +27,11 @@ def trace_error_decorator(func):
             status = account_error_status(message)
             if status:
                 return StreamData(platform=self.platform, is_live=False, extra={"account_status": status})
+            response = getattr(exc, "response", None)
+            if getattr(response, "status_code", None) == 429 or re.search(
+                r"\b429\b|too many requests|rate limit exceeded|(?:访问|请求|操作)过于频繁", message, re.IGNORECASE
+            ):
+                return StreamData(platform=self.platform, extra={"room_status": "room_limited"})
             raise
 
     return wrapper

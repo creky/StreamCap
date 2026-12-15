@@ -82,6 +82,7 @@ def get_route_handler() -> dict[str, str]:
         "/recordings": "recordings",
         "/settings": "settings",
         "/storage": "storage",
+        "/logs": "logs",
         "/about": "about",
     }
 

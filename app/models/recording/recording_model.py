@@ -1,3 +1,4 @@
+import asyncio
 from datetime import date, datetime, timedelta
 
 RECORDING_STRATEGIES = ("full", "minutes_30", "minutes_60", "hourly")
@@ -55,6 +56,9 @@ class Recording:
         self.segment_time = segment_time
         self.recording_strategy = "inherit"
         self.strategy_state = {}
+        self.settings_lock = asyncio.Lock()
+        self.custom_name = False
+        self.custom_dir = False
         self.streamer_name = streamer_name
         self.scheduled_recording = scheduled_recording
         self.scheduled_start_time = scheduled_start_time
@@ -104,6 +108,10 @@ class Recording:
     def paused_today(self) -> bool:
         return self.skip_recording_date == date.today().isoformat()
 
+    @property
+    def has_pending_recording(self) -> bool:
+        return self.strategy_state.get("url") == self.url or (self.is_live and bool(self.cumulative_duration))
+
     def next_detection_at(self, default_interval):
         now = datetime.now()
         started = datetime.combine(now.date(), self.detection_time) if self.detection_time else now
@@ -117,6 +125,8 @@ class Recording:
             "rec_id": self.rec_id,
             "url": self.url,
             "streamer_name": self.streamer_name,
+            **({"custom_name": True} if self.custom_name else {}),
+            **({"custom_dir": True} if self.custom_dir else {}),
             "record_format": self.record_format,
             "quality": self.quality,
             "segment_record": self.segment_record,
@@ -176,6 +186,8 @@ class Recording:
         recording.skip_recording_date = data.get("skip_recording_date")
         recording.recording_strategy = data.get("recording_strategy", "inherit")
         recording.strategy_state = data.get("strategy_state") or {}
+        recording.custom_name = data.get("custom_name", False)
+        recording.custom_dir = data.get("custom_dir", False)
         if recording.last_duration_str is not None:
             recording.last_duration = timedelta(seconds=float(recording.last_duration_str))
         return recording

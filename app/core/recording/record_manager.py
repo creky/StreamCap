@@ -15,9 +15,12 @@ from ...utils.logger import logger
 from ..platforms.douyin import DouyinLiveStream
 from ..platforms.kuaishou import KuaishouLoginError, KuaishouTimeoutError
 from ..platforms.platform_handlers import get_platform_info
+from ..platforms.stream_cdp import StreamBrowser
 from ..runtime.process_manager import BackgroundService
+from .interval_recovery import recover_intervals
 from .kuaishou_monitor import KuaishouCooldownError, KuaishouMonitor
 from .platform_directories import platform_directories, rotate_platform_directories
+from .recording_log import RecordingLog, failure_reason
 from .stream_manager import LiveStreamRecorder
 
 
@@ -28,6 +31,9 @@ class GlobalRecordingState:
 class RecordingManager:
     def __init__(self, services):
         self.services = services
+        self.log = RecordingLog()
+        self.started_at_ns = time.time_ns()
+        self.recovery_task = None
         self._recordings_save_lock = asyncio.Lock()
         self.settings = services.settings_config
         self.loop_time_seconds = None
@@ -40,6 +46,7 @@ class RecordingManager:
         max_concurrent = int(self.settings.user_config.get("platform_max_concurrent_requests", 3))
         self.platform_semaphores = defaultdict(lambda: asyncio.Semaphore(max_concurrent))
         self.kuaishou_monitor = KuaishouMonitor(self, max_concurrent)
+        self.stream_browser = StreamBrowser(max_concurrent)
         self.identity_semaphore = asyncio.Semaphore(1)
         self.identity_requests = {}
         self.identity_retry_after = {}
@@ -116,7 +123,7 @@ class RecordingManager:
 
         return not pending
 
-    async def persist_recordings(self, *, additions=(), removals=()):
+    async def persist_recordings(self, *, additions=(), removals=(), edit=None):
         """Commit a single list snapshot on the recording service's event loop."""
         async def save():
             async with self._recordings_save_lock:
@@ -124,13 +131,20 @@ class RecordingManager:
                 updated = [rec for rec in self.recordings if rec not in removed]
                 updated.extend(additions)
                 snapshot = [rec.to_dict() for rec in updated]
+                if edit:
+                    recording, changes = edit
+                    if recording not in updated:
+                        return False
+                    snapshot[updated.index(recording)].update(changes)
                 if await self.services.config_manager.save_recordings_config(snapshot) is False:
                     return False
 
+                if edit:
+                    recording.update(changes)
                 for rec in removals:
                     self.cancel_strategy_check(rec)
                     rec.monitor_status = False
-                    self.stop_recording(rec)
+                    self.stop_recording(rec, reason="removed")
                 self.recordings[:] = updated
                 self.refresh_recording_duplicates()
                 if removals:
@@ -278,18 +292,81 @@ class RecordingManager:
                 recording.duplicate_names = names
                 self.services.broadcast_card_update(recording)
 
-    async def update_recording_card(self, recording: Recording, updated_info: dict):
-        """Update an existing recording object and persist changes to a JSON file."""
-        if recording:
-            if updated_info.get("url") is not None and updated_info["url"] != recording.url:
-                updated_info.setdefault("live_url", None)
-                updated_info.setdefault("account_status", None)
-                updated_info.setdefault("platform_user_id", None)
-                updated_info.setdefault("douyin_sec_uid", None)
-            recording.update(updated_info)
-            await self.persist_recordings()
+    def link_locked(self, recording: Recording):
+        return recording.is_recording or recording.stopping_in_progress or recording.rec_id in self.active_recorders
+
+    async def update_recording_card(self, recording: Recording, changes: dict):
+        backend_loop = self.services.backend_loop
+        if backend_loop is not None and backend_loop is not asyncio.get_running_loop():
+            return await asyncio.wrap_future(self.services.run_coro(self.update_recording_card(recording, changes)))
+
+        async with recording.settings_lock:
+            if "url" in changes:
+                if self.link_locked(recording):
+                    return "recording_link_locked"
+                platform, key = get_platform_info(changes.get("live_url") or changes["url"])
+                changes.update(
+                    platform=platform, platform_key=key, account_status=None, platform_user_id=None, douyin_sec_uid=None
+                )
+                if not recording.custom_dir:
+                    changes.setdefault("recording_dir", None)
+
+            slots = await self.get_scheduled_time_range(
+                changes.get("scheduled_start_time", recording.scheduled_start_time),
+                changes.get("monitor_hours", recording.monitor_hours),
+            )
+            scheduled = changes.get("scheduled_recording", recording.scheduled_recording)
+            if scheduled and not slots:
+                return "time_out_of_range"
+            if changes.get("segment_record", recording.segment_record):
+                seconds = str(changes.get("segment_time", recording.segment_time) or "").strip()
+                if not seconds.isdecimal() or int(seconds) < 1:
+                    return "input_segment_time"
+
+            if not await self.persist_recordings(edit=(recording, changes)):
+                return "add_recording_save_failed"
+
+            if "url" in changes:
+                self.log.reset(recording)
+                recording.is_live = False
+                recording.manually_stopped = False
+                recording.live_title = recording.preview_url = None
+                recording.cumulative_duration = recording.last_duration = timedelta()
+                recording.showed_checking_status = False
+            recording.scheduled_time_range = slots
+            recording.update_title(self._[recording.quality])
+            recorder = self.active_recorders.get(recording.rec_id)
+            if recorder:
+                capture_changed = changes.keys() & {
+                    "quality", "video_bitrate", "record_format", "segment_record", "recording_dir",
+                    "flv_use_direct_download",
+                }
+                if (
+                    recording.only_notify_no_record or not self.in_schedule(recording) or capture_changed
+                    or ("segment_time" in changes and recording.segment_record)
+                    or recorder.strategy.mode != recorder.strategy.effective_mode()
+                ):
+                    recorder.recheck_after_edit = True
+                    recorder.request_stop()
+            else:
+                # Discard the pending lookup before it can start a recorder with the old settings.
+                check = self.active_checks.pop(recording.rec_id, None)
+                if check:
+                    check.cancel()
+                    recording.is_checking = False
+                self.cancel_strategy_check(recording)
+                if recording.paused_today:
+                    recording.status_info = RecordingStatus.NOT_RECORDING_TODAY
+                elif not recording.monitor_status:
+                    recording.status_info = RecordingStatus.STOPPED_MONITORING
+                else:
+                    self.services.run_coro(self.check_if_live(recording))
+
             if not recording.platform_user_id:
                 self.services.run_coro(self.resolve_recording_identities([recording.to_dict()]))
+            self.services.broadcast_card_update(recording)
+            self.services.broadcast_pubsub("update", recording)
+            return None
 
     @staticmethod
     async def _update_recording(
@@ -310,7 +387,7 @@ class RecordingManager:
             return await asyncio.wrap_future(self.services.run_coro(self.pause_recording_today(recording)))
         recording.skip_recording_date = datetime.now().date().isoformat()
         self.cancel_strategy_check(recording)
-        self.stop_recording(recording, manually_stopped=True)
+        self.stop_recording(recording, reason="today")
         recording.status_info = RecordingStatus.NOT_RECORDING_TODAY
         self.services.broadcast_card_update(recording)
         self.services.broadcast_pubsub("update", recording)
@@ -340,7 +417,7 @@ class RecordingManager:
             self.services.broadcast_card_update(recording)
             self.services.broadcast_pubsub("update", recording)
 
-            self.services.run_coro(self.check_if_live(recording))
+            self.services.run_coro(self.check_if_live(recording, restart_strategy=True))
 
             if auto_save:
                 self.services.run_coro(self.persist_recordings())
@@ -355,7 +432,7 @@ class RecordingManager:
         recording.skip_recording_date = None
         if recording.monitor_status:
             self.cancel_strategy_check(recording)
-            self.stop_recording(recording, manually_stopped=True)
+            self.stop_recording(recording, reason="monitor")
             await self._update_recording(
                 recording=recording,
                 monitor_status=False,
@@ -365,7 +442,7 @@ class RecordingManager:
             )
             recording.is_checking = False
             check = self.active_checks.pop(recording.rec_id, None)
-            if check:
+            if check and recording.rec_id not in self.active_recorders:
                 check.cancel()
             self.services.broadcast_card_update(recording)
             self.services.broadcast_pubsub("update", recording)
@@ -493,27 +570,48 @@ class RecordingManager:
         if not RecordingManager.is_periodic_task_running():
             logger.info(f"Initializing periodic live check task with interval: {interval}s")
             RecordingManager._periodic_task = asyncio.create_task(periodic_check())
+            if self.recovery_task is None:
+                self.recovery_task = asyncio.create_task(recover_intervals(self, self.started_at_ns))
+                self.register_runtime_task(self.recovery_task)
         else:
             logger.info("Periodic live check task already running globally, skipping initialization")
 
-    async def check_if_live(self, recording: Recording):
+    @staticmethod
+    def in_schedule(recording: Recording) -> bool:
+        return not recording.scheduled_recording or any(
+            utils.is_current_time_within_range(slot) for slot in recording.scheduled_time_range or []
+        )
+
+    async def check_if_live(self, recording: Recording, *, restart_strategy: bool = False):
         """Check if the live stream is available, fetch stream data and update is_live status."""
 
         backend_loop = self.services.backend_loop
         if backend_loop is not None and backend_loop is not asyncio.get_running_loop():
-            return await asyncio.wrap_future(self.services.run_coro(self.check_if_live(recording)))
+            return await asyncio.wrap_future(
+                self.services.run_coro(self.check_if_live(recording, restart_strategy=restart_strategy))
+            )
         if self._deferred_checks is not None:
             self._deferred_checks.add(recording.rec_id)
             return
+        if restart_strategy and (pending := self.active_checks.get(recording.rec_id)):
+            await asyncio.wait([pending])
+            if recording.status_info not in (RecordingStatus.STRATEGY_PAUSED, RecordingStatus.STRATEGY_COMPLETE):
+                return
         if recording.rec_id in self.active_checks:
             return
         check = asyncio.current_task()
         self.active_checks[recording.rec_id] = check
+        failure = None
         try:
             if recording.paused_today:
                 recording.status_info = RecordingStatus.NOT_RECORDING_TODAY
                 return
-            recording.manually_stopped = False
+            if restart_strategy and not recording.is_recording:
+                previous = self.active_recorders.get(recording.rec_id)
+                if previous:
+                    await previous.capture_finished.wait()
+                    if self.active_checks.get(recording.rec_id) is not check or recording.paused_today:
+                        return
             if recording.is_recording or recording.stopping_in_progress:
                 logger.debug(f"Skip check_if_live because recording is busy: {recording.url}")
                 return
@@ -521,7 +619,6 @@ class RecordingManager:
             if recording.rec_id in self.active_recorders:
                 logger.debug(f"Skip check_if_live because recorder is active: {recording.url}")
                 return
-
             if not recording.monitor_status:
                 recording.display_title = f"[{self._['monitor_stopped']}] {recording.title}"
                 recording.status_info = RecordingStatus.STOPPED_MONITORING
@@ -532,30 +629,23 @@ class RecordingManager:
             recording.detection_time = datetime.now().time()
             recording.is_checking = True
 
-            priority = not recording.showed_checking_status
+            priority = restart_strategy or not recording.showed_checking_status
             if priority:
                 recording.status_info = RecordingStatus.STATUS_CHECKING
                 recording.showed_checking_status = True
                 self.services.broadcast_card_update(recording)
 
             if recording.scheduled_recording:
-                scheduled_time_range_list = await self.get_scheduled_time_range(
+                recording.scheduled_time_range = await self.get_scheduled_time_range(
                     recording.scheduled_start_time, recording.monitor_hours
                 )
-                recording.scheduled_time_range = scheduled_time_range_list
-                in_scheduled = False
-                for scheduled_time_range in scheduled_time_range_list or []:
-                    in_scheduled = utils.is_current_time_within_range(scheduled_time_range)
-                    if in_scheduled:
-                        break
 
-                if not in_scheduled:
+                # A paused capture still needs a confirmed end, even outside its start window.
+                if not self.in_schedule(recording) and not recording.has_pending_recording:
                     recording.status_info = RecordingStatus.NOT_IN_SCHEDULED_CHECK
                     recording.is_live = False
                     recording.is_checking = False
-                    logger.info(
-                        f"Skip Detection: {recording.url} not in scheduled check range {scheduled_time_range_list}"
-                    )
+                    logger.info(f"Skip Detection: {recording.url} outside {recording.scheduled_time_range}")
                     self.services.broadcast_card_update(recording)
                     return
 
@@ -637,21 +727,16 @@ class RecordingManager:
                 if not recording.monitor_status:
                     recording.status_info = RecordingStatus.STOPPED_MONITORING
                     return
-                if recording.scheduled_recording and not any(
-                    utils.is_current_time_within_range(slot) for slot in recording.scheduled_time_range or []
-                ):
-                    recording.status_info = RecordingStatus.NOT_IN_SCHEDULED_CHECK
-                    return
             else:
                 async with self.platform_semaphores[platform_key]:
                     stream_info = await recorder.fetch_stream()
-                    logger.info(f"Stream Data: {stream_info}")
+                    logger.info("[{}] 直播检测结果 is_live={}", platform, getattr(stream_info, "is_live", None))
             if platform_key == "douyin" and stream_info and recording.url == recording_url:
                 if recording.fill_missing_identity(stream_info.extra or {}):
                     await self.persist_recordings()
                 elif stream_info.anchor_name and not recording.platform_user_id:
                     self.services.run_coro(self.resolve_recording_identities([recording.to_dict()]))
-            if platform_key == "douyin" and recording.url != recording_url:
+            if recording.url != recording_url or self.active_checks.get(recording.rec_id) is not check:
                 return
             if stream_info and getattr(stream_info, "live_url", None) and recording.live_url != stream_info.live_url:
                 recording.live_url = stream_info.live_url
@@ -663,10 +748,18 @@ class RecordingManager:
                 recording.kuaishou_resume_time = self.kuaishou_monitor.resume_time
                 recording.status_info = RecordingStatus.KUAISHOU_COOLDOWN
                 return
-            if room_status == "page_wait":
-                next_check = recording.next_detection_at(self.loop_time_seconds)
+            if room_status in ("page_wait", "room_limited"):
+                deadline = stream_info.extra.get("retry_at")
+                if deadline:
+                    delay = max(0, deadline - asyncio.get_running_loop().time())
+                    next_check = datetime.now() + timedelta(seconds=delay)
+                else:
+                    next_check = recording.next_detection_at(self.loop_time_seconds)
                 recording.kuaishou_resume_time = next_check.strftime("%H:%M:%S")
-                recording.status_info = RecordingStatus.KUAISHOU_PAGE_WAIT
+                recording.status_info = (
+                    RecordingStatus.KUAISHOU_COOLDOWN if room_status == "room_limited"
+                    else RecordingStatus.KUAISHOU_PAGE_WAIT
+                )
                 return
             if room_status in ("login_required", "cdp_login", "timeout", "skipped"):
                 recording.status_info = {
@@ -687,7 +780,9 @@ class RecordingManager:
                 account_status = (stream_info.extra or {}).get("account_status") if stream_info else None
                 if account_status:
                     recording.account_status = account_status
-                    recording.is_live = False
+                    self.log.add(recording, "check_error", account_status)
+                    if not recording.has_pending_recording:
+                        recording.is_live = False
                     recording.is_checking = False
                     recording.status_info = (
                         RecordingStatus.MONITORING if recording.monitor_status else RecordingStatus.STOPPED_MONITORING
@@ -711,7 +806,7 @@ class RecordingManager:
                 stream_info.anchor_name = utils.clean_name(stream_info.anchor_name, self._["live_room"])
 
             anchor_name = (stream_info.anchor_name or "").strip()
-            if anchor_name and anchor_name != recording.streamer_name:
+            if anchor_name and not recording.custom_name and anchor_name != recording.streamer_name:
                 recording.streamer_name = anchor_name
                 recording.update_title(self._[recording.quality])
                 await self.persist_recordings()
@@ -728,19 +823,33 @@ class RecordingManager:
                 recording.status_info = RecordingStatus.MONITORING
                 return
 
-            if recording.strategy_state and stream_info.is_live is None and room_status != "offline":
+            if not stream_info.is_live and room_status != "offline" and (
+                stream_info.is_live is None or (room_status and recording.has_pending_recording)
+            ):
                 recording.status_info = RecordingStatus.LIVE_STATUS_CHECK_ERROR
                 return
-            can_record = await recorder.strategy.prepare(stream_info.is_live)
+            async with recording.settings_lock:
+                if self.active_checks.get(recording.rec_id) is not check:
+                    return
+                if stream_info.is_live and not self.in_schedule(recording):
+                    recording.status_info = RecordingStatus.NOT_IN_SCHEDULED_CHECK
+                    return
+                was_live = recording.is_live or recording.has_pending_recording or (
+                    restart_strategy and recording.manually_stopped
+                )
+                can_record = await recorder.strategy.prepare(stream_info.is_live, restart=restart_strategy)
             if recording.paused_today or not recording.monitor_status:
                 return
+            recording.manually_stopped = False
+            self.log.add(recording, "live" if stream_info.is_live else "offline")
             if stream_info.is_live:
                 recording.live_title = stream_info.title
                 recording.title = f"{recording.streamer_name} - {self._[recording.quality]}"
                 recording.display_title = f"[{self._['is_live']}] {recording.title}"
 
-                if not recording.is_live:
-                    recording.is_live = stream_info.is_live
+                new_broadcast = not recording.is_live and not (restart_strategy and was_live)
+                recording.is_live = True
+                if new_broadcast:
                     recording.notified_live_start = False
                     recording.notified_live_end = False
 
@@ -785,9 +894,10 @@ class RecordingManager:
                     self.start_update(recording)
                     try:
                         await recorder.start_recording(stream_info)
-                    except Exception:
+                    except Exception as exc:
                         await recorder.remove_active_recorder()
                         recording.is_recording = False
+                        failure = ("error", *failure_reason(exc, "start_failed"))
                         raise
                 else:
                     if recording.notified_live_start:
@@ -796,20 +906,25 @@ class RecordingManager:
                     else:
                         recording.loop_time_seconds = self.loop_time_seconds
 
-                    recording.cumulative_duration = timedelta()
-                    recording.last_duration = timedelta()
                     recording.status_info = RecordingStatus.LIVE_BROADCASTING
 
             else:
                 recording.is_recording = False
-                if recording.is_live:
-                    recording.is_live = False
-                    asyncio.create_task(recorder.end_message_push())
-
-                recording.status_info = RecordingStatus.MONITORING
+                recording.is_live = False
+                if was_live:
+                    await recorder.end_message_push()
+                    recording.live_title = recording.preview_url = recording.record_url = None
+                    recording.start_time = None
+                    recording.loop_time_seconds = self.loop_time_seconds
+                recording.status_info = (
+                    RecordingStatus.MONITORING
+                    if self.in_schedule(recording)
+                    else RecordingStatus.NOT_IN_SCHEDULED_CHECK
+                )
                 recording.display_title = recording.title
 
         except Exception as exc:
+            failure = failure or ("check_error", *failure_reason(exc, "check_failed"))
             if not recording.is_recording:
                 recording.status_info = RecordingStatus.LIVE_STATUS_CHECK_ERROR
             logger.error(
@@ -828,6 +943,7 @@ class RecordingManager:
                     recording.status_info = RecordingStatus.STOPPED_MONITORING
                 elif recording.status_info == RecordingStatus.STATUS_CHECKING:
                     recording.status_info = RecordingStatus.LIVE_STATUS_CHECK_ERROR
+                self.log.checked(recording, failure)
                 self.services.broadcast_card_update(recording)
                 self.services.broadcast_pubsub("update", recording)
 
@@ -836,11 +952,9 @@ class RecordingManager:
         if self._deferred_checks is not None:
             return
         if recording.is_live and not recording.is_recording and not recording.paused_today:
-            # Reset cumulative and last durations for a fresh start
             recording.update(
                 {
-                    "cumulative_duration": timedelta(),
-                    "last_duration": timedelta(),
+                    "last_duration": recording.cumulative_duration,
                     "start_time": datetime.now(),
                     "is_recording": True,
                 }
@@ -869,7 +983,7 @@ class RecordingManager:
         self._deferred_checks = {rec.rec_id for rec in running}
         try:
             for rec in running:
-                self.stop_recording(rec)
+                self.stop_recording(rec, reason="folders")
                 self.services.broadcast_card_update(rec)
 
             deadline = loop.time() + 60
@@ -906,7 +1020,7 @@ class RecordingManager:
                     if rec.rec_id in deferred and rec.monitor_status and not rec.paused_today:
                         self.services.run_coro(self.check_if_live(rec))
 
-    def stop_recording(self, recording: Recording, manually_stopped: bool = True):
+    def stop_recording(self, recording: Recording, manually_stopped: bool = True, *, reason="manual"):
         """Stop the recording process."""
         recording.is_live = False
         if recording.is_recording:
@@ -918,11 +1032,13 @@ class RecordingManager:
             if recording.rec_id in self.active_recorders:
                 recorder = self.active_recorders[recording.rec_id]
                 logger.debug(f"Found recorder instance - id: {id(recorder)}")
-                recorder.request_stop()
+                recorder.request_stop(reason)
                 logger.info(f"Requested stop for recorder: {recording.rec_id}")
             else:
                 logger.warning(f"No active recorder found for {recording.rec_id}, cannot request stop")
                 recording.force_stop = True
+                if reason:
+                    self.log.add(recording, "paused", reason)
                 logger.info(f"Set force_stop=True for recording: {recording.rec_id}")
 
             if recording.start_time is not None:
@@ -938,6 +1054,10 @@ class RecordingManager:
             logger.info(f"Stopped recording for {recording.title}")
 
             self.services.run_coro(self._reset_stopping_flag(recording))
+        elif reason == "today":
+            self.log.add(recording, "paused", reason)
+        elif reason == "monitor":
+            self.log.add(recording, "monitor")
 
     def get_duration(self, recording: Recording):
         """Get the duration of the current recording session in a formatted string."""
@@ -960,12 +1080,14 @@ class RecordingManager:
         try:
             free_space = utils.check_disk_capacity(output_dir)
         except OSError as exc:
+            self.log.storage_error = "directory"
             self.services.recording_enabled = False
             logger.warning("Cannot check recording directory {}: {}", output_dir, exc)
             self.services.broadcast_snack(self._["recording_directory_unavailable"].format(path=output_dir))
             return
 
         if free_space < disk_space_limit:
+            self.log.storage_error = "disk"
             self.services.recording_enabled = False
             logger.error(f"Disk space remaining is below {disk_space_limit} GB. Recording function disabled")
             self.services.broadcast_snack(
@@ -975,6 +1097,7 @@ class RecordingManager:
             )
 
         else:
+            self.log.storage_error = None
             self.services.recording_enabled = True
 
     @staticmethod
@@ -987,7 +1110,14 @@ class RecordingManager:
             try:
                 hours = monitor_hours_list[index] if index < len(monitor_hours_list) else ""
                 if start_time and hours:
-                    end_time = utils.add_hours_to_time(start_time, float(hours or 5))
+                    start_time = utils.add_hours_to_time(start_time, 0)
+                    duration = float(hours)
+                    if duration == 24:
+                        scheduled_time_range_list.append("00:00:00~23:59:59")
+                        continue
+                    if not 0 < duration < 24:
+                        continue
+                    end_time = utils.add_hours_to_time(start_time, duration)
                     scheduled_time_range = f"{start_time}~{end_time}"
                     scheduled_time_range_list.append(scheduled_time_range)
             except Exception:

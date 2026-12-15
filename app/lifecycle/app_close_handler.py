@@ -34,7 +34,10 @@ async def handle_app_close(page: ft.Page, app, save_progress_overlay) -> None:
     async def close_dialog_dismissed(e):
         app.recording_enabled = False
         if not app.is_web_mode:
-            await app.record_manager.kuaishou_monitor.browser.close()
+            await asyncio.gather(
+                app.record_manager.kuaishou_monitor.browser.close(),
+                app.record_manager.stream_browser.close(),
+            )
 
         app.settings.user_config["last_route"] = page.route
         await app.config_manager.save_user_config(app.settings.user_config)

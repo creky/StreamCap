@@ -72,14 +72,26 @@ class DouyinHandler(PlatformHandler):
         if "v.douyin.com" in live_url or "www.douyin.com/user" in live_url:
             try:
                 json_data = await self.live_stream.fetch_app_stream_data(url=live_url)
-            except DouyinIdentityError:
-                logger.warning("Douyin stream fallback start: reason=unique_id_unavailable, timeout_seconds=30")
+            except RuntimeError as exc:
+                if isinstance(exc, DouyinIdentityError):
+                    reason = "unique_id_unavailable"
+                # Streamget wraps get_sec_user_id failures in RuntimeError, even for empty HTTP errors.
+                elif "v.douyin.com" in live_url and str(exc).startswith("An error occurred:"):
+                    reason = "share_redirect_failed"
+                else:
+                    raise
+                cause = exc.__cause__ or exc.__context__ or exc
+                logger.warning(
+                    "Douyin stream fallback start: reason={}, error={}, timeout_seconds=30",
+                    reason,
+                    type(cause).__name__,
+                )
                 fallback = DouyinLiveStream(proxy_addr=self.proxy, cookies=self.cookies)
                 try:
                     async with asyncio.timeout(30):
                         json_data = await fallback.fetch_app_stream_data(url=live_url)
-                except Exception as exc:
-                    logger.warning("Douyin stream fallback failed: error={}", type(exc).__name__)
+                except Exception as fallback_error:
+                    logger.warning("Douyin stream fallback failed: error={}", type(fallback_error).__name__)
                     raise
                 logger.info("Douyin stream fallback succeeded: room_available=true")
         else:
@@ -173,22 +185,23 @@ class KuaishouHandler(PlatformHandler):
             )
             try:
                 result = await desktop_query(fetch_desktop) if desktop_query else await fetch_desktop()
-            except (httpx.HTTPError, KuaishouLoginError, KuaishouPageError, KuaishouRoomRetryError):
+            except KuaishouTimeoutError:
+                raise
+            except KuaishouPageError:
                 if public:
                     return public
                 raise
-            if result.get("is_live") or result.get("account_status") or result.get("room_status") in (
-                "cooldown", "cdp_login"
-            ):
-                return result
-            return public or result
+            # A public profile confirms live status, but must not hide a specific playback failure.
+            if public and result.get("room_status") in ("pending", "offline"):
+                return public
+            return result
 
         try:
             json_data = await room_query(load) if room_query else await load(profile_url)
         except KuaishouLoginError:
             json_data = {"room_status": "login_required"}
-        except KuaishouRoomRetryError:
-            json_data = {"room_status": "pending"}
+        except KuaishouRoomRetryError as exc:
+            json_data = {"room_status": "room_limited" if exc.frequent else "page_wait"}
         except (httpx.TimeoutException, KuaishouTimeoutError):
             json_data = {"room_status": "timeout"}
         except (httpx.HTTPError, KuaishouPageError):
@@ -197,13 +210,13 @@ class KuaishouHandler(PlatformHandler):
             return StreamData(
                 platform=self.platform, is_live=False, extra={"account_status": json_data["account_status"]}
             )
-        if not json_data.get("anchor_name") or json_data.get("room_status") in ("waiting_stream", "offline"):
+        if json_data.get("room_status") and not json_data.get("is_live"):
             return StreamData(
                 platform="快手直播",
                 anchor_name=json_data.get("anchor_name") or "",
                 live_url=json_data.get("live_url", live_url),
                 is_live=False,
-                extra={"room_status": json_data["room_status"]},
+                extra={"room_status": json_data["room_status"], "retry_at": json_data.get("retry_at")},
             )
         try:
             stream = await self.live_stream.fetch_stream_url(json_data, self.record_quality)
@@ -215,6 +228,11 @@ class KuaishouHandler(PlatformHandler):
             return []
         if not stream.record_url and stream.m3u8_url:
             stream.record_url = stream.m3u8_url
+        if stream.is_live and not stream.record_url:
+            return StreamData(
+                platform="快手直播", anchor_name=stream.anchor_name, live_url=live_url,
+                is_live=False, extra={"room_status": "waiting_stream"},
+            )
         if stream.is_live:
             logger.debug("[快手] 主播={} 清晰度={} 录制地址={}", live_url, self.record_quality, stream.record_url)
         return stream

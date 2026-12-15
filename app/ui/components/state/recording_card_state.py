@@ -27,10 +27,10 @@ class RecordingCardState:
             return CardStateType.CHECKING
         elif recording.status_info == RecordingStatus.AWAITING_ROOM_STATUS:
             return CardStateType.MONITORING
-        elif recording.is_live or recording.status_info == RecordingStatus.KUAISHOU_LIVE_WAIT:
-            return CardStateType.LIVE
         elif recording.status_info == RecordingStatus.NOT_IN_SCHEDULED_CHECK:
             return CardStateType.STOPPED
+        elif recording.is_live or recording.status_info == RecordingStatus.KUAISHOU_LIVE_WAIT:
+            return CardStateType.LIVE
         return CardStateType.OFFLINE
 
     @staticmethod

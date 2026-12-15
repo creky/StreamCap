@@ -308,6 +308,12 @@ class RecordingCardManager:
 
     async def update_card(self, recording):
         """Update the recording card, filter visibility and status counts."""
+        editor = self.app.active_recording_dialog
+        if editor and editor.recording is recording:
+            locked = self.app.record_manager.link_locked(recording)
+            if editor.url_field.read_only != locked:
+                editor.url_field.read_only = locked
+                self.safe_update(editor.url_field, "Update recording link failed")
         if recording.rec_id in self.cards_obj:
             try:
                 self.app.recordings.refresh_status_counts()
@@ -390,22 +396,6 @@ class RecordingCardManager:
         except Exception as e:
             logger.debug(f"Show recording info dialog failed: {e}")
 
-    async def edit_recording_callback(self, recording_list: list[dict]):
-        recording_dict = recording_list[0]
-        rec_id = recording_dict["rec_id"]
-        recording = self.app.record_manager.find_recording_by_id(rec_id)
-
-        await self.app.record_manager.update_recording_card(recording, updated_info=recording_dict)
-        if not recording_dict["monitor_status"]:
-            recording.display_title = f"[{self._['monitor_stopped']}] " + recording.title
-
-        recording.scheduled_time_range = await self.app.record_manager.get_scheduled_time_range(
-            recording.scheduled_start_time, recording.monitor_hours
-        )
-
-        await self.update_card(recording)
-        self.app.page.pubsub.send_others_on_topic("update", recording_dict)
-
     async def on_toggle_recording(self, recording: Recording):
         """Toggle the recording state for a specific recording."""
         if recording and recording.paused_today:
@@ -417,18 +407,19 @@ class RecordingCardManager:
                 await self.app.snack_bar.show_snack_bar(self._["stop_record_tip"])
             else:
                 if recording.monitor_status:
-                    await self.app.record_manager.check_if_live(recording)
+                    await self.app.record_manager.check_if_live(recording, restart_strategy=True)
                     if recording.status_info in (
                         RecordingStatus.AWAITING_ROOM_STATUS, RecordingStatus.KUAISHOU_COOLDOWN,
                         RecordingStatus.KUAISHOU_QUEUED, RecordingStatus.KUAISHOU_CDP_LOGIN,
                         RecordingStatus.KUAISHOU_PAGE_WAIT, RecordingStatus.KUAISHOU_LIVE_WAIT,
                         RecordingStatus.KUAISHOU_LOGIN_REQUIRED, RecordingStatus.KUAISHOU_TIMEOUT,
                         RecordingStatus.STRATEGY_PAUSED, RecordingStatus.STRATEGY_COMPLETE,
+                        RecordingStatus.NOT_IN_SCHEDULED_CHECK, RecordingStatus.NOT_RECORDING_SPACE,
+                        RecordingStatus.LIVE_STATUS_CHECK_ERROR, RecordingStatus.LIVE_BROADCASTING,
                     ):
                         message = self._[recording.status_info].format(time=recording.kuaishou_resume_time)
                         await self.app.snack_bar.show_snack_bar(message)
-                    elif recording.is_live:
-                        self.app.record_manager.start_update(recording)
+                    elif recording.is_recording:
                         await self.app.snack_bar.show_snack_bar(self._["pre_record_tip"], bgcolor=ft.Colors.PRIMARY)
                     else:
                         await self.app.snack_bar.show_snack_bar(self._["is_not_live_tip"])
@@ -567,15 +558,7 @@ class RecordingCardManager:
     async def edit_recording_button_click(self, _, recording: Recording):
         """Handle edit button click by showing the edit dialog with existing recording info."""
 
-        if recording.is_recording or recording.monitor_status:
-            await self.app.snack_bar.show_snack_bar(self._["please_stop_monitor_tip"])
-            return
-
-        await RecordingDialog(
-            self.app,
-            on_confirm_callback=self.edit_recording_callback,
-            recording=recording,
-        ).show_dialog()
+        await RecordingDialog(self.app, recording=recording).show_dialog()
 
     async def recording_delete_button_click(self, _, recording: Recording):
         try:
