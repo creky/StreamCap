@@ -17,6 +17,11 @@ PART_NAME = re.compile(r"\.streamcap-[a-f0-9]{32}(?:_[0-9]+)?\.[a-z0-9]+")
 # Carry the correction across packets, shifting PTS and DTS equally to preserve B-frame ordering.
 DTS_SHIFT = "if(eq(N,0),0,PREV_OUTDTS-if(lte(DTS,PREV_INDTS),DTS-max(1,DURATION),PREV_INDTS))"
 CORRECT_TIMESTAMPS = f"setts=pts='PTS+{DTS_SHIFT}':dts='DTS+{DTS_SHIFT}'"
+VERIFY_MEDIA = [
+    "-xerror", "-abort_on", "empty_output_stream",
+    "-af", "astats=measure_perchannel=none:measure_overall=Number_of_samples",
+    "-fps_mode", "passthrough", "-enc_time_base:v", "demux",
+]
 
 
 class RecordingStrategy:
@@ -173,10 +178,21 @@ class RecordingStrategy:
                     for index, path in enumerate(outputs):
                         dest = path.with_suffix("." + fmt)
                         command = self.recorder._build_conversion_command(str(path), fmt, str(dest))
-                        await run_ffmpeg(self.recorder.services, command)
+                        dest, _ = await _write_interval(self.recorder.services, command)
                         if not dest.stat().st_size:
                             raise OSError("Empty interval conversion")
                         outputs[index] = dest
+                if fmt == "mp4":
+                    duration = 0
+                    for path in outputs + ([tail] if tail else []):
+                        seconds, _, info = await run_ffmpeg(self.recorder.services, [
+                            "ffmpeg", "-hide_banner", "-nostats", "-threads", "1", "-i", str(path),
+                            "-map", "0:v:0", "-map", "0:a:0?", *VERIFY_MEDIA, "-f", "null", "-",
+                        ])
+                        check_audio_duration(info, seconds)
+                        duration += seconds
+                    if abs(duration - total) > max(2, len(paths)):
+                        raise OSError(f"Interval duration mismatch: {duration:.2f}s, expected {total:.2f}s")
                 for path in outputs:
                     with reserve_output_stem(preferred, {fmt}, False) as stem:
                         dest = Path(f"{stem}.{fmt}")
@@ -221,25 +237,76 @@ async def merge_parts(services, paths, work, container, total, size=0):
     ]
     if size:
         cmd.extend(["-f", "segment", "-segment_time", str(size), "-reset_timestamps", "1"])
-    # Keep incomplete segments from the first attempt out of the corrected output.
-    for attempt in ("strict", "corrected"):
-        prefix = str(Path(work) / attempt)
-        suffix = ("_%03d." if size else ".") + container
-        output_arg = (prefix.replace("%", "%%") if size else prefix) + suffix
-        result = await run_ffmpeg(services, [*cmd, output_arg], manifest, retry_dts=attempt == "strict")
-        if result is not None:
-            duration, _, _ = result
-            break
-        logger.warning("Interval merge: non-monotonic DTS, retrying with timestamp correction")
-        cmd.extend(["-bsf:v", CORRECT_TIMESTAMPS, "-bsf:a", CORRECT_TIMESTAMPS])
-
-    outputs = [Path(p) for p in recording_output_files(prefix + suffix, bool(size))]
+    suffix = ("_%03d." if size else ".") + container
+    cmd.append(str(Path(work) / ("merged" + suffix)))
+    output, duration = await _write_interval(services, cmd, manifest, segmented=bool(size))
+    outputs = [Path(p) for p in recording_output_files(str(output), bool(size))]
     if not outputs or duration < total - max(2, len(paths)) or any(not p.stat().st_size for p in outputs):
         raise OSError("Incomplete interval merge")
     return outputs
 
 
-async def run_ffmpeg(services, command, manifest=None, *, retry_dts=False):
+def check_audio_duration(info, seconds):
+    header = info.partition(b"Stream mapping:")[0]
+    if not re.search(rb"Stream #0:\d+.*?: Audio:", header):
+        return
+    rate = re.search(rb"Audio: .*?(\d+) Hz", header)
+    samples = re.search(rb"Number of samples: (\d+)", info)
+    if not rate or not samples:
+        raise OSError("Cannot verify interval audio duration")
+    audio_seconds = int(samples[1]) / int(rate[1])
+    if abs(audio_seconds - seconds) > 2:
+        raise OSError(f"Interval audio duration mismatch: {audio_seconds:.2f}s, expected {seconds:.2f}s")
+
+
+class FFmpegError(OSError):
+    def __init__(self, code, errors):
+        self.errors = errors
+        detail = errors.decode(errors="replace").strip()
+        if len(detail) > 8192:
+            detail = detail[:4096] + "\n...\n" + detail[-4096:]
+        super().__init__(f"FFmpeg exit={code}: {detail}")
+
+
+async def _write_interval(services, command, manifest=None, *, segmented=False):
+    output = Path(command[-1])
+    correct_dts = encode_audio = False
+    while True:
+        cmd = command[:-1]
+        if encode_audio:
+            # Allow isolated bad audio packets through the decoder. Validate the result before publishing.
+            if "-xerror" in cmd:
+                cmd.remove("-xerror")
+            cmd.extend(["-c:a", "aac", "-abort_on", "empty_output_stream"])
+        if correct_dts:
+            cmd.extend(["-bsf:v", CORRECT_TIMESTAMPS])
+            if not encode_audio:
+                cmd.extend(["-bsf:a", CORRECT_TIMESTAMPS])
+        parent = str(output.parent).replace("%", "%%") if segmented else output.parent
+        cmd.append(str(Path(parent) / output.name))
+        try:
+            seconds, _, _ = await run_ffmpeg(services, cmd, manifest)
+            return output, seconds
+        except FFmpegError as exc:
+            errors = exc.errors
+            if manifest and not correct_dts and b"Non-monotonic DTS" in errors:
+                correct_dts = True
+                retry = "dts"
+            elif (
+                output.suffix == ".mp4" and not encode_audio
+                and b"Invalid data found when processing input" in errors
+                and (re.search(rb"\[aost#\d+:\d+/copy\b", errors) or b"aac_adtstoasc" in errors)
+            ):
+                encode_audio = True
+                retry = "aac"
+            else:
+                raise
+            logger.warning("Interval merge retry ({}): {}", retry, exc)
+            # A failed muxer may have already written a partial file or several segments.
+            output = output.with_name(f"{retry}-{output.name}")
+
+
+async def run_ffmpeg(services, command, manifest=None):
     process = await asyncio.create_subprocess_exec(
         command[0], "-nostdin", "-progress", "pipe:1", *command[1:],
         stdin=asyncio.subprocess.PIPE if manifest else asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
@@ -256,8 +323,6 @@ async def run_ffmpeg(services, command, manifest=None, *, retry_dts=False):
         with suppress(ValueError):
             services.process_manager.ffmpeg_processes.remove(process)
     readings = re.findall(rb"out_time_us=(\d+)", progress)
-    if retry_dts and process.returncode and b"Non-monotonic DTS" in errors:
-        return None
     if process.returncode or not readings:
-        raise OSError(f"FFmpeg exit={process.returncode}: {errors.decode(errors='replace')[-500:]}")
+        raise FFmpegError(process.returncode, errors)
     return int(readings[-1]) / 1_000_000, progress, errors

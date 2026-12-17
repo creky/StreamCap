@@ -11,7 +11,7 @@ from ...utils import utils
 from ...utils.logger import logger
 from .output_paths import reserve_output_stem
 from .platform_directories import PLATFORM_FOLDERS
-from .recording_strategy import PART_NAME, merge_parts, run_ffmpeg
+from .recording_strategy import PART_NAME, VERIFY_MEDIA, check_audio_duration, merge_parts, run_ffmpeg
 
 
 @dataclass
@@ -91,9 +91,10 @@ async def _inspect(services, path, *, verify=False):
     # Packet counts plus decoded keyframes survive TS/MP4 remuxing and timestamp correction.
     stat = path.stat()
     cmd = ["ffmpeg", "-hide_banner", "-nostats", "-threads", "1", "-protocol_whitelist", "file"]
-    cmd.extend(["-xerror"] if verify else ["-skip_frame", "nokey"])
+    if not verify:
+        cmd.extend(["-skip_frame", "nokey"])
     cmd.extend(["-i", str(path), "-map", "0:v:0", "-map", "0:a:0?"])
-    cmd.extend(["-fps_mode", "passthrough", "-enc_time_base:v", "demux"] if verify else ["-c", "copy"])
+    cmd.extend(VERIFY_MEDIA if verify else ["-c", "copy"])
     cmd.extend(["-f", "null", "-", "-map", "0:v:0"])
     if verify:
         cmd.extend(["-vf", "select=key"])
@@ -108,6 +109,8 @@ async def _inspect(services, path, *, verify=False):
     if not duration or not size or not frames or not keys or not streams or int(frames[-1]) == 0:
         raise OSError("无法确认视频完整性")
     seconds = int(duration[1]) * 3600 + int(duration[2]) * 60 + float(duration[3])
+    if verify:
+        check_audio_duration(info, seconds)
     clip = Clip(path, stat, seconds, int(frames[-1]), keys, (size[1], tuple(streams)))
     if not clip.unchanged() or seconds <= 0:
         raise OSError("文件仍在变动或时长无效")
