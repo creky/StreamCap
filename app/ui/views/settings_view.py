@@ -202,9 +202,11 @@ class SettingsPage(PageBase):
 
         if key == "loop_time_seconds":
             self.app.record_manager.initialize_dynamic_state()
+        if key == "enable_rate_limit" and not self.user_config[key]:
+            self.app.services.run_coro(self.app.record_manager.kuaishou_monitor.clear_limits())
         if key in {"scheduled_shutdown_enabled", "scheduled_shutdown_time"}:
             await self.app.shutdown_manager.reschedule()
-        save_delay = 0 if key == "enable_proxy" else None
+        save_delay = 0 if key in {"enable_proxy", "enable_rate_limit"} else None
         self.page.run_task(self.delay_handler.start_task_timer, self.save_user_config_after_delay, save_delay)
         self.has_unsaved_changes["user_config"] = True
 
@@ -443,6 +445,15 @@ class SettingsPage(PageBase):
                                 width=100,
                                 data="loop_time_seconds",
                                 on_change=self.on_change,
+                            ),
+                        ),
+                        self.create_setting_row(
+                            self._["enable_rate_limit"],
+                            ft.Switch(
+                                value=self.get_config_value("enable_rate_limit", True),
+                                data="enable_rate_limit",
+                                on_change=self.on_change,
+                                tooltip=self._["enable_rate_limit_tip"],
                             ),
                         ),
                         self.create_setting_row(

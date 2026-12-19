@@ -88,10 +88,12 @@ def bundled_node_source(target_platform: str) -> Path:
 
 def pyinstaller_command(args: argparse.Namespace, target_platform: str) -> list[str]:
     contents_directory = "_internal" if target_platform == "windows" else "."
+    launcher = (
+        [str(ROOT / "scripts" / "pyinstaller_windows.py")] if target_platform == "windows" else ["-m", "PyInstaller"]
+    )
     command = [
         sys.executable,
-        "-m",
-        "PyInstaller",
+        *launcher,
         "--onedir",
         "-w",
         "--contents-directory",
@@ -110,8 +112,6 @@ def pyinstaller_command(args: argparse.Namespace, target_platform: str) -> list[
         "streamget",
         "--name",
         APP_NAME,
-        "--icon",
-        str(ROOT / ("assets/icons/Appicon.icns" if target_platform == "macos" else "assets/icon.ico")),
         "--noconfirm",
     ]
 
@@ -125,6 +125,7 @@ def pyinstaller_command(args: argparse.Namespace, target_platform: str) -> list[
             command.extend(["--add-data", add_data_arg(str(source), destination, target_platform)])
         command.extend(["--exclude-module", "PIL.AvifImagePlugin", "--exclude-module", "PIL._avif"])
     else:
+        command.extend(["--icon", str(ROOT / "assets/icons/Appicon.icns")])
         command.extend(["--add-data", add_data_arg(str(ROOT / "assets"), "assets", target_platform)])
 
     ffmpeg_source = bundled_ffmpeg_source(target_platform)

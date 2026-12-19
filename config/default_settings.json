@@ -17,6 +17,7 @@
     "video_format": "TS",
     "record_quality": "OD",
     "loop_time_seconds": "180",
+    "enable_rate_limit": true,
     "segmented_recording_enabled": true,
     "force_https_recording": true,
     "default_live_source": "FLV",

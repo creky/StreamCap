@@ -13,11 +13,11 @@ from ...models.recording.recording_status_model import RecordingStatus
 from ...utils import utils
 from ...utils.logger import logger
 from ..platforms.douyin import DouyinLiveStream
-from ..platforms.kuaishou import KuaishouLoginError, KuaishouTimeoutError
+from ..platforms.kuaishou import KuaishouLoginError, KuaishouRateLimitError, KuaishouTimeoutError
 from ..platforms.platform_handlers import get_platform_info
 from ..platforms.stream_cdp import StreamBrowser
 from ..runtime.process_manager import BackgroundService
-from .interval_recovery import recover_intervals
+from .interval_recovery import recover_recordings
 from .kuaishou_monitor import KuaishouCooldownError, KuaishouMonitor
 from .platform_directories import platform_directories, rotate_platform_directories
 from .recording_log import RecordingLog, failure_reason
@@ -80,6 +80,10 @@ class RecordingManager:
         if not GlobalRecordingState.recordings:
             GlobalRecordingState.recordings = [Recording.from_dict(rec) for rec in recordings_data]
         logger.info(f"Live Recordings: Loaded {len(self.recordings)} items")
+
+    @property
+    def rate_limit_enabled(self):
+        return self.settings.get_config_value("enable_rate_limit", True)
 
     def initialize_dynamic_state(self):
         """Initialize dynamic state for all recordings."""
@@ -401,6 +405,12 @@ class RecordingManager:
         if backend_loop is not None and backend_loop is not asyncio.get_running_loop():
             return await asyncio.wrap_future(self.services.run_coro(self.start_monitor_recording(recording, auto_save)))
         if not recording.monitor_status or recording.skip_recording_date:
+            if (
+                not recording.monitor_status
+                and self.rate_limit_enabled
+                and get_platform_info(recording.live_url or recording.url)[1] == "kuaishou"
+            ):
+                self.kuaishou_monitor.reset_limits(recording)
             recording.skip_recording_date = None
             recording.detection_time = None
             recording.is_checking = True
@@ -571,7 +581,7 @@ class RecordingManager:
             logger.info(f"Initializing periodic live check task with interval: {interval}s")
             RecordingManager._periodic_task = asyncio.create_task(periodic_check())
             if self.recovery_task is None:
-                self.recovery_task = asyncio.create_task(recover_intervals(self, self.started_at_ns))
+                self.recovery_task = asyncio.create_task(recover_recordings(self, self.started_at_ns))
                 self.register_runtime_task(self.recovery_task)
         else:
             logger.info("Periodic live check task already running globally, skipping initialization")
@@ -653,8 +663,7 @@ class RecordingManager:
             recording_url = recording.url
             query_live_url = recording.live_url or recording_url
             platform, platform_key = get_platform_info(query_live_url)
-            if platform_key == "kuaishou" and asyncio.get_running_loop().time() < self.kuaishou_monitor.retry_at:
-                recording.kuaishou_resume_time = self.kuaishou_monitor.resume_time
+            if platform_key == "kuaishou" and self.kuaishou_monitor.is_limited(recording):
                 recording.status_info = RecordingStatus.KUAISHOU_COOLDOWN
                 return
 
@@ -673,9 +682,14 @@ class RecordingManager:
                 except KuaishouLoginError:
                     recording.status_info = RecordingStatus.KUAISHOU_LOGIN_REQUIRED
                     return
+                except KuaishouRateLimitError:
+                    recording.status_info = RecordingStatus.AWAITING_ROOM_STATUS
+                    return
                 except KuaishouCooldownError:
-                    recording.kuaishou_resume_time = self.kuaishou_monitor.resume_time
-                    recording.status_info = RecordingStatus.KUAISHOU_COOLDOWN
+                    recording.status_info = (
+                        RecordingStatus.KUAISHOU_COOLDOWN if self.rate_limit_enabled
+                        else RecordingStatus.AWAITING_ROOM_STATUS
+                    )
                     return
                 if recording not in self.recordings or recording.url != recording_url:
                     return
@@ -741,11 +755,13 @@ class RecordingManager:
             if stream_info and getattr(stream_info, "live_url", None) and recording.live_url != stream_info.live_url:
                 recording.live_url = stream_info.live_url
                 self.services.run_coro(self.persist_recordings())
-            room_status = (
-                (stream_info.extra or {}).get("room_status") if platform_key == "kuaishou" and stream_info else None
-            )
+            room_status = (stream_info.extra or {}).get("room_status") if stream_info else None
+            if room_status in ("cooldown", "room_limited") and not self.rate_limit_enabled:
+                recording.status_info = RecordingStatus.AWAITING_ROOM_STATUS
+                return
+            if platform_key != "kuaishou":
+                room_status = None
             if room_status == "cooldown":
-                recording.kuaishou_resume_time = self.kuaishou_monitor.resume_time
                 recording.status_info = RecordingStatus.KUAISHOU_COOLDOWN
                 return
             if room_status in ("page_wait", "room_limited"):

@@ -9,7 +9,7 @@ from app.core.runtime.paths import log_dir
 os.makedirs(log_dir, exist_ok=True)
 use_multiprocessing_queue = not (getattr(sys, "frozen", False) and sys.platform == "darwin")
 logger.add(
-    os.path.join(log_dir, "streamget.log"),
+    os.path.join(log_dir, "streamget.{time:YYYY-MM-DD}.log"),
     level="DEBUG",
     format="{time:YYYY-MM-DD HH:mm:ss.SSS} | {level: <8} | {name}:{function}:{line} - {message}",
     filter=lambda i: i["level"].name != "STREAM",
@@ -17,7 +17,8 @@ logger.add(
     diagnose=False,
     enqueue=use_multiprocessing_queue,
     retention=3,
-    rotation="3 MB",
+    rotation="00:00",
+    delay=True,
     encoding="utf-8",
 )
 

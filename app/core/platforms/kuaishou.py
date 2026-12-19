@@ -141,7 +141,7 @@ async def request_page(url: str, headers: dict, proxy: str | None, timeout: int,
         exc.reason = "HTTP 429" if response.status_code == 429 else (
             "Retry-After" if exc.delay is not None else "平台提示请求频繁"
         )
-        report("WARNING", f"原因={exc.reason} 异常={type(exc).__name__}", "限频冷却")
+        report("WARNING", f"原因={exc.reason} 异常={type(exc).__name__}")
         raise
     except KuaishouRoomRetryError as exc:
         report("DEBUG", f"直播间提示={exc}", "等待下一轮检测")

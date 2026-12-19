@@ -72,6 +72,8 @@ class Recording:
         self.douyin_sec_uid = None
         self.kuaishou_profile_url = None
         self.kuaishou_resume_time = ""
+        self.kuaishou_ignored_limits = set()
+        self.kuaishou_retry = None
         self.duplicate_names = []
         self.scheduled_time_range = None
         self.title = f"{streamer_name} - {self.quality}"

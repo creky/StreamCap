@@ -2,7 +2,6 @@ import asyncio
 import os
 import re
 import shutil
-import subprocess
 import sys
 import time
 from contextlib import ExitStack
@@ -21,9 +20,10 @@ from ..media.direct_downloader import DirectStreamDownloader
 from ..platforms import platform_handlers
 from ..platforms.platform_handlers import StreamData
 from ..runtime.process_manager import BackgroundService
+from .interval_recovery import inspect_clip, verify_conversion
 from .output_paths import recording_output_files, reserve_output_stem
 from .recording_log import failure_reason
-from .recording_strategy import RecordingStrategy
+from .recording_strategy import RecordingStrategy, interval_workspace, retry_file_operation, run_ffmpeg, write_media
 
 T = TypeVar("T")
 
@@ -68,6 +68,8 @@ class LiveStreamRecorder:
         self.direct_downloader = None
         self.uses_temporary_ts_capture = False
         self.segment_conversion_tasks: dict[str, asyncio.Task[str | None]] = {}
+        self.failed_segments: set[str] = set()
+        self.capture_failed = False
         self.min_valid_recording_duration = 25
         self.recording_start_time = 0
         os.makedirs(self.output_dir, exist_ok=True)
@@ -473,6 +475,10 @@ class LiveStreamRecorder:
         include_latest_segment: bool = True,
     ) -> None:
         for source_path in self._get_conversion_candidates(save_file_path, include_latest_segment):
+            # Retry a failed closed segment once at the end, not on every recording poll.
+            if source_path in self.failed_segments and not include_latest_segment:
+                continue
+            logger.info("录制文件待转换：{} -> {}", source_path, target_format)
             self.segment_conversion_tasks[source_path] = asyncio.create_task(
                 self.convert_recording_output(
                     source_path,
@@ -492,10 +498,12 @@ class LiveStreamRecorder:
                 if converted_path:
                     converted_outputs.append(converted_path)
                 else:
+                    self.failed_segments.add(source_path)
                     self.log.add(self.recording, "error", "conversion_failed")
             except Exception as e:
+                self.failed_segments.add(source_path)
                 self.log.add(self.recording, "error", *failure_reason(e, "conversion_failed"))
-                logger.error(f"Failed to convert recording output: {e}")
+                logger.error("录制文件转换失败，保留原片 {}：{}", source_path, e)
             finally:
                 self.segment_conversion_tasks.pop(source_path, None)
 
@@ -598,6 +606,8 @@ class LiveStreamRecorder:
         requested_save_format = self.save_format
         self.uses_temporary_ts_capture = False
         self.segment_conversion_tasks.clear()
+        self.failed_segments.clear()
+        self.capture_failed = False
         filename = self._get_filename(stream_info)
         self.output_dir = self._get_output_dir(stream_info)
         record_url = self._get_record_url(stream_info)
@@ -881,27 +891,37 @@ class LiveStreamRecorder:
             await process.wait()
             stderr = await stderr_task
             return_code = process.returncode
-            safe_return_codes = {0, 255}
+            self.capture_failed = return_code not in (0, 255)
             valid_output = self._cleanup_invalid_output_files(save_file_path)
+            # The last segment was excluded while FFmpeg held it open, even if the stream later failed.
+            segmented_mp4 = self.segment_record and conversion_target_format == "mp4"
+            if valid_output and segmented_mp4:
+                logger.info(
+                    "分段录制结束，检查剩余 TS：主播={}，退出码={}，文件={}",
+                    self.recording.streamer_name, return_code, save_file_path,
+                )
+                self._queue_output_conversions(
+                    save_file_path, conversion_target_format, delete_original_after_conversion
+                )
             readings = re.findall(rb"out_time_us=(\d+)", await progress_task)
             seconds = int(readings[-1]) / 1_000_000 if readings else last_output_at - self.recording_start_time
             if self.strategy.limit:
                 seconds = await self.strategy.finish(seconds if valid_output else 0)
             failure = None
-            if return_code not in safe_return_codes:
+            if self.capture_failed:
                 reason, detail = failure_reason(stderr.decode(errors="replace"), "ffmpeg_exit")
                 failure = reason, detail or (str(return_code) if reason == "ffmpeg_exit" else "")
             self._log_capture_end(seconds, valid_output, stalled_recording, failure)
             await self.remove_active_recorder()
 
-            if return_code not in safe_return_codes:
+            if self.capture_failed:
                 error_output = stderr.decode(errors="replace").strip()
                 if error_output:
                     logger.error(f"FFmpeg Stderr Output: {error_output.splitlines()[-1]}")
                 if not self.recording.is_recording:
                     self._handle_recording_error(record_name, self._["record_stream_error"])
 
-            if return_code in safe_return_codes:
+            if not self.capture_failed:
                 if not self.strategy.limit and not self.recording.is_recording:
                     await self._handle_recording_finished(
                         record_name, stalled=stalled_recording, valid_output=valid_output
@@ -924,14 +944,11 @@ class LiveStreamRecorder:
                 script_save_type = save_type
 
                 if conversion_target_format:
-                    converted_outputs = await self._drain_output_conversion_tasks()
-                    self._queue_output_conversions(
-                        save_file_path,
-                        conversion_target_format,
-                        delete_original_after_conversion,
-                        include_latest_segment=True,
-                    )
-                    converted_outputs.extend(await self._drain_output_conversion_tasks(wait_for_all=True))
+                    if not segmented_mp4:
+                        self._queue_output_conversions(
+                            save_file_path, conversion_target_format, delete_original_after_conversion
+                        )
+                    converted_outputs = await self._drain_output_conversion_tasks(wait_for_all=True)
 
                     if converted_outputs:
                         script_save_file_path = self.get_converted_output_path(
@@ -1087,59 +1104,51 @@ class LiveStreamRecorder:
         self, source_file_path: str, target_format: str, is_original_delete: bool = True
     ) -> str | None:
         """Actual execution method for converting recordings into the final target format."""
-        converts_success = False
-        save_path = ""
+        source = Path(source_file_path)
+        save_path = self.get_converted_output_path(source_file_path, target_format)
+        dest = Path(save_path)
         try:
-            source_file_path = source_file_path.replace("\\", "/")
-            if os.path.exists(source_file_path) and os.path.getsize(source_file_path) > 0:
-                save_path = self.get_converted_output_path(source_file_path, target_format)
-                ffmpeg_command = self._build_conversion_command(
-                    source_file_path,
-                    target_format,
-                    save_path,
-                )
-                process = await asyncio.create_subprocess_exec(
-                    *ffmpeg_command,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    startupinfo=self.subprocess_start_info,
-                )
-
-                self.services.process_manager.add_process(process)
-                task = asyncio.create_task(process.communicate())
-                _, stderr = await task
-                if process.returncode == 0:
-                    converts_success = True
-                    logger.info(f"Recording conversion completed: {save_path}")
-                else:
-                    logger.error(
-                        f"Recording conversion failed! Error message: {stderr.decode() if stderr else 'Unknown error'}"
-                    )
-
-        except subprocess.CalledProcessError as e:
-            logger.error(f"Recording conversion failed! Error message: {e.output.decode()}")
+            before = source.stat()
+            if not before.st_size:
+                raise OSError("原片为空")
+            if dest.exists():
+                raise FileExistsError(f"目标文件已存在：{dest}")
+            if self.segment_record and source.suffix.lower() == ".ts" and target_format == "mp4":
+                async with interval_workspace(dest.parent) as work:
+                    temporary = Path(work) / "segment.mp4"
+                    command = self._build_conversion_command(source_file_path, target_format, str(temporary))
+                    command[1:1] = ["-v", "error", "-xerror", "-abort_on", "empty_output_stream"]
+                    output, _ = await write_media(self.services, command)
+                    if self.capture_failed or output != temporary:
+                        clip = await inspect_clip(self.services, source)
+                        await verify_conversion(self.services, [clip], output)
+                    if not output.stat().st_size or dest.exists():
+                        raise OSError(f"转换结果为空或目标文件已存在：{dest}")
+                    await retry_file_operation(output.rename, dest)
+            else:
+                command = self._build_conversion_command(source_file_path, target_format, save_path)
+                await run_ffmpeg(self.services, command)
+            logger.info("录制文件转换完成：{} -> {}", source, dest)
+        except (OSError, ValueError) as exc:
+            logger.error("录制文件转换失败，保留原片 {}：{}", source, exc)
+            return None
 
         try:
-            if converts_success:
-                if is_original_delete:
-                    await asyncio.sleep(1)
-                    if os.path.exists(source_file_path):
-                        os.remove(source_file_path)
-                    logger.info(f"Delete Original File: {source_file_path}")
-                else:
-                    converts_dir = f"{os.path.dirname(save_path)}/original"
-                    os.makedirs(converts_dir, exist_ok=True)
-                    shutil.move(source_file_path, converts_dir)
-                    logger.info(f"Move Converted Source File: {source_file_path}")
-                return save_path
-
-        except subprocess.CalledProcessError as e:
-            logger.error(f"Error occurred during conversion: {e}")
-        except Exception as e:
-            logger.error(f"An unknown error occurred: {e}")
-
-        return None
+            current = source.stat()
+            if (
+                not os.path.samestat(before, current) or before.st_size != current.st_size
+                or before.st_mtime_ns != current.st_mtime_ns
+            ):
+                logger.warning("转换期间原片已变化，保留原片 {}", source)
+            elif is_original_delete:
+                await retry_file_operation(source.unlink)
+            else:
+                originals = dest.parent / "original"
+                originals.mkdir(exist_ok=True)
+                await retry_file_operation(shutil.move, source, originals)
+        except OSError as exc:
+            logger.warning("转换完成后处理原片失败 {}：{}", source, exc)
+        return save_path
 
     def custom_script_execute(
         self,

@@ -5,13 +5,22 @@ import shutil
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 from ...utils import utils
 from ...utils.logger import logger
-from .output_paths import reserve_output_stem
+from .output_paths import SEGMENT_NUMBER, reserve_output_stem
 from .platform_directories import PLATFORM_FOLDERS
-from .recording_strategy import PART_NAME, VERIFY_MEDIA, check_audio_duration, merge_parts, run_ffmpeg
+from .recording_strategy import (
+    PART_NAME,
+    VERIFY_MEDIA,
+    audio_duration,
+    check_durations,
+    interval_workspace,
+    media_duration,
+    merge_parts,
+    retry_file_operation,
+    run_ffmpeg,
+)
 
 
 @dataclass
@@ -22,6 +31,7 @@ class Clip:
     frames: int
     keys: tuple[bytes, ...]
     streams: tuple
+    audio_seconds: float | None = None
 
     @property
     def start(self):
@@ -45,31 +55,51 @@ class Clip:
 
 def _scan(roots, owners, protected, started):
     folders = []
+    sources = []
     is_junction = getattr(os.path, "isjunction", None)
     for root in sorted(roots, key=lambda p: len(p.parts)):
-        if not root.is_dir() or root.is_symlink() or (is_junction and is_junction(root)):
+        if (
+            root.name.casefold() == "original" or root.name.startswith(".streamcap-")
+            or not root.is_dir() or root.is_symlink() or (is_junction and is_junction(root))
+        ):
             continue
         for parent, dirs, names in os.walk(root):
             folder = Path(parent)
             dirs[:] = [
-                d for d in dirs if not d.startswith(".streamcap-") and folder / d not in roots
+                d for d in dirs if d.casefold() != "original" and not d.startswith(".streamcap-")
+                and folder / d not in roots
                 and not (is_junction and is_junction(folder / d))
             ]
-            if not any(PART_NAME.fullmatch(name) for name in names):
+            has_intervals = any(PART_NAME.fullmatch(name) for name in names)
+            if not has_intervals and not any(name.lower().endswith(".ts") for name in names):
                 continue
+            present = {name.casefold() for name in names}
             parts, existing = [], []
             for name in names:
                 path = folder / name
-                if path.suffix.lower() not in (".ts", ".mp4") or path.is_symlink():
+                ext = path.suffix.lower()
+                if ext != ".ts" and not (has_intervals and ext == ".mp4"):
                     continue
-                if PART_NAME.fullmatch(name):
-                    try:
-                        if path.stat().st_mtime_ns < started and path.is_file():
-                            (existing if path in protected else parts).append(path)
-                    except OSError:
+                try:
+                    if path.is_symlink() or not path.is_file():
                         continue
-                elif not name.startswith(".streamcap-") and path.is_file():
-                    existing.append(path)
+                    if PART_NAME.fullmatch(name):
+                        if path.stat().st_mtime_ns < started:
+                            (existing if path in protected else parts).append(path)
+                        continue
+                    if has_intervals and not name.startswith(".streamcap-"):
+                        existing.append(path)
+                    if ext != ".ts" or path.with_suffix(".mp4").name.casefold() in present or path in protected:
+                        continue
+                    family = SEGMENT_NUMBER.sub("", path.stem)
+                    if f".{family}.streamcap-lock".casefold() in present:
+                        continue
+                    if family != path.stem and folder / f"{family}_%03d.ts" in protected:
+                        continue
+                    if path.stat().st_mtime_ns < started:
+                        sources.append(path)
+                except OSError:
+                    continue
             if not parts:
                 continue
             authors = owners.get(folder, set())
@@ -84,10 +114,10 @@ def _scan(roots, owners, protected, started):
                 logger.warning("间隔录像恢复：无法确定唯一主播，保留原片 {}", folder)
                 continue
             folders.append((folder, next(iter(authors)), parts, existing))
-    return folders
+    return folders, sources
 
 
-async def _inspect(services, path, *, verify=False):
+async def inspect_clip(services, path, *, verify=False):
     # Packet counts plus decoded keyframes survive TS/MP4 remuxing and timestamp correction.
     stat = path.stat()
     cmd = ["ffmpeg", "-hide_banner", "-nostats", "-threads", "1", "-protocol_whitelist", "file"]
@@ -101,31 +131,45 @@ async def _inspect(services, path, *, verify=False):
     cmd.extend(["-fps_mode", "passthrough", "-f", "framemd5", "pipe:1"])
     _, data, info = await run_ffmpeg(services, cmd)
     header = info.partition(b"Stream mapping:")[0]
-    duration = re.search(rb"Duration: (\d+):(\d+):([\d.]+)", header)
     streams = re.findall(rb"Stream #0:\d+.*?: (Video|Audio): (\w+)", header)
     size = re.search(rb"#dimensions 0: (\d+x\d+)", data)
     frames = re.findall(rb"(?m)^frame=(\d+)", data)
     keys = tuple(re.findall(rb"(?m)^0,.*?,\s*([a-f0-9]{32})\s*$", data))
-    if not duration or not size or not frames or not keys or not streams or int(frames[-1]) == 0:
+    if not size or not frames or not keys or not streams or int(frames[-1]) == 0:
         raise OSError("无法确认视频完整性")
-    seconds = int(duration[1]) * 3600 + int(duration[2]) * 60 + float(duration[3])
-    if verify:
-        check_audio_duration(info, seconds)
+    seconds = media_duration(info)
     clip = Clip(path, stat, seconds, int(frames[-1]), keys, (size[1], tuple(streams)))
+    if verify:
+        clip.audio_seconds = audio_duration(info)
     if not clip.unchanged() or seconds <= 0:
         raise OSError("文件仍在变动或时长无效")
     return clip
 
 
-async def _recover_group(services, folder, author, clips):
+async def verify_conversion(services, clips, output):
+    seconds = sum(clip.seconds for clip in clips)
+    result = await inspect_clip(services, output, verify=True)
+    await check_durations(
+        services, [clip.path for clip in clips], [(result.audio_seconds, result.seconds)], seconds
+    )
+    if (
+        result.streams != clips[0].streams or result.frames != sum(clip.frames for clip in clips)
+        or result.keys != tuple(key for clip in clips for key in clip.keys)
+        or abs(result.seconds - seconds) > max(1, len(clips) * 0.25)
+        or not all(clip.unchanged() for clip in clips)
+    ):
+        raise OSError("转换结果与原片不一致")
+
+
+async def _recover_group(services, clips, *, author=None):
+    source = clips[0].path
+    folder = source.parent
     required = sum(clip.stat.st_size for clip in clips)
     mixed = len({clip.path.suffix for clip in clips}) > 1
     reserve = float(services.settings_config.user_config.get("recording_space_threshold") or 0) * 1024**3
     if shutil.disk_usage(folder).free < reserve + required * (2 if mixed else 1):
         raise OSError("磁盘可用空间不足")
-    timestamp = datetime.fromtimestamp(clips[0].start).strftime("%Y-%m-%d_%H-%M-%S")
-    preferred = folder / f"{author}_{timestamp}"
-    with TemporaryDirectory(dir=folder, prefix=".streamcap-") as work:
+    async with interval_workspace(folder) as work:
         paths = []
         for index, clip in enumerate(clips):
             path = clip.path
@@ -137,28 +181,31 @@ async def _recover_group(services, folder, author, clips):
                     "-c", "copy", "-f", "mpegts", str(path),
                 ])
             paths.append(path)
-        seconds = sum(clip.seconds for clip in clips)
-        (output,) = await merge_parts(services, paths, work, "mp4", seconds)
-        result = await _inspect(services, output, verify=True)
-        if (
-            result.streams != clips[0].streams or result.frames != sum(clip.frames for clip in clips)
-            or result.keys != tuple(key for clip in clips for key in clip.keys)
-            or abs(result.seconds - seconds) > max(1, len(clips) * 0.25)
-            or not all(clip.unchanged() for clip in clips)
-        ):
-            raise OSError("恢复结果与原片不一致")
+        (output,) = await merge_parts(services, paths, work, "mp4")
+        await verify_conversion(services, clips, output)
         if not services.recording_enabled:
             return
-        with reserve_output_stem(preferred, {"mp4"}, False) as stem:
-            dest = Path(f"{stem}.mp4")
-            output.rename(dest)
-        logger.info("间隔录像恢复完成：{} 个片段 -> {}", len(clips), dest)
+        if author is None:
+            dest = source.with_suffix(".mp4")
+            # Publish without replacing an MP4 created while FFmpeg was running.
+            if os.name == "nt":
+                await retry_file_operation(output.rename, dest)
+            else:
+                os.link(output, dest)
+            logger.info("启动补转完成：{} -> {}", source, dest)
+        else:
+            timestamp = datetime.fromtimestamp(clips[0].start).strftime("%Y-%m-%d_%H-%M-%S")
+            preferred = folder / f"{author}_{timestamp}"
+            with reserve_output_stem(preferred, {"mp4"}, False) as stem:
+                dest = Path(f"{stem}.mp4")
+                await retry_file_operation(output.rename, dest)
+            logger.info("间隔录像恢复完成：{} 个片段 -> {}", len(clips), dest)
         for clip in clips:
             if clip.unchanged():
                 clip.path.unlink()
 
 
-async def recover_intervals(manager, started):
+async def recover_recordings(manager, started):
     services = manager.services
     roots = {Path(manager.settings.get_video_save_path()).absolute()}
     owners = {}
@@ -173,7 +220,7 @@ async def recover_intervals(manager, started):
         if current := state.get("current"):
             protected.add(Path(current["path"]).absolute())
 
-    folders = await asyncio.to_thread(_scan, roots, owners, protected, started)
+    folders, sources = await asyncio.to_thread(_scan, roots, owners, protected, started)
     for folder, author, parts, existing in folders:
         clips = []
         for path in parts + existing:
@@ -182,7 +229,7 @@ async def recover_intervals(manager, started):
             if not clips and path in existing:
                 break
             try:
-                clip = await _inspect(services, path)
+                clip = await inspect_clip(services, path)
             except OSError as exc:
                 logger.warning("间隔录像恢复：跳过 {}，{}", path, exc)
                 continue
@@ -207,6 +254,18 @@ async def recover_intervals(manager, started):
             if not services.recording_enabled or manager._deferred_checks is not None:
                 return
             try:
-                await _recover_group(services, folder, author, group)
+                await _recover_group(services, group, author=author)
             except (OSError, ValueError) as exc:
                 logger.warning("间隔录像恢复失败，保留原片 {}：{}", folder, exc)
+
+    for path in sources:
+        if not services.recording_enabled or manager._deferred_checks is not None:
+            return
+        try:
+            if path.with_suffix(".mp4").exists() or path.is_symlink() or path.stat().st_mtime_ns >= started:
+                continue
+            logger.info("启动补转 TS：{}", path)
+            clip = await inspect_clip(services, path)
+            await _recover_group(services, [clip])
+        except (OSError, ValueError) as exc:
+            logger.warning("启动补转失败，保留原片 {}：{}", path, exc)
