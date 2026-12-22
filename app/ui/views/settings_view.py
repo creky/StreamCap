@@ -181,7 +181,9 @@ class SettingsPage(PageBase):
     async def on_change(self, e):
         """Handle changes in any input field and trigger auto-save."""
         key = e.control.data
-        if isinstance(e.control, (ft.Switch, ft.Checkbox)):
+        if key == "default_live_source":
+            self.user_config[key] = e.control.value
+        elif isinstance(e.control, (ft.Switch, ft.Checkbox)):
             value = e.data
             self.user_config[key] = value if isinstance(value, bool) else str(value).lower() == "true"
         else:
@@ -206,7 +208,7 @@ class SettingsPage(PageBase):
             self.app.services.run_coro(self.app.record_manager.kuaishou_monitor.clear_limits())
         if key in {"scheduled_shutdown_enabled", "scheduled_shutdown_time"}:
             await self.app.shutdown_manager.reschedule()
-        save_delay = 0 if key in {"enable_proxy", "enable_rate_limit"} else None
+        save_delay = 0 if key in {"enable_proxy", "enable_rate_limit", "default_live_source"} else None
         self.page.run_task(self.delay_handler.start_task_timer, self.save_user_config_after_delay, save_delay)
         self.has_unsaved_changes["user_config"] = True
 
@@ -489,7 +491,7 @@ class SettingsPage(PageBase):
                             self._["default_live_source"],
                             ft.Dropdown(
                                 options=[ft.dropdown.DropdownOption(i) for i in ["HLS", "FLV"]],
-                                value=self.get_config_value("default_live_source", "FLV"),
+                                value=self.get_config_value("default_live_source", "HLS"),
                                 width=200,
                                 data="default_live_source",
                                 on_select=self.on_change,

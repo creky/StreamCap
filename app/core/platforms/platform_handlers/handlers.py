@@ -8,7 +8,7 @@ from deprecated import deprecated
 from streamget.platforms.douyin.live_stream import DouyinIdentityError
 
 from ....utils.logger import logger
-from ..douyin import DouyinLiveStream
+from ..douyin import DouyinLiveStream, douyin_backup_urls
 from ..errors import trace_error_decorator
 from ..kuaishou import (
     KuaishouLiveStream,
@@ -97,6 +97,8 @@ class DouyinHandler(PlatformHandler):
         else:
             json_data = await self.live_stream.fetch_web_stream_data(url=live_url)
         stream_info = await self.live_stream.fetch_stream_url(json_data, self.record_quality)
+        if stream_info.is_live and (backups := douyin_backup_urls(json_data, stream_info)):
+            stream_info.extra = (stream_info.extra or {}) | {"backup_sources": backups}
         owner = json_data.get("owner") or {}
         user_id = owner.get("unique_id")
         sec_uid = owner.get("sec_uid") or owner.get("secUid")
@@ -204,7 +206,9 @@ class KuaishouHandler(PlatformHandler):
             json_data = {"room_status": "room_limited" if exc.frequent else "page_wait"}
         except (httpx.TimeoutException, KuaishouTimeoutError):
             json_data = {"room_status": "timeout"}
-        except (httpx.HTTPError, KuaishouPageError):
+        except KuaishouPageError:
+            json_data = {"room_status": "page_error"}
+        except httpx.HTTPError:
             return []
         if json_data.get("account_status"):
             return StreamData(

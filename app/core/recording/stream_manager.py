@@ -4,15 +4,17 @@ import re
 import shutil
 import sys
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import TypeVar
+from urllib.parse import parse_qs, urlsplit
 
 from ...messages import desktop_notify, message_pusher
 from ...models.media.video_quality_model import VideoQuality
 from ...models.recording.recording_status_model import RecordingStatus
+from ...scripts.ffmpeg_install import ffmpeg_executable
 from ...utils import utils
 from ...utils.logger import logger
 from ..media import ffmpeg_builders
@@ -22,7 +24,7 @@ from ..platforms.platform_handlers import StreamData
 from ..runtime.process_manager import BackgroundService
 from .interval_recovery import inspect_clip, verify_conversion
 from .output_paths import recording_output_files, reserve_output_stem
-from .recording_log import failure_reason
+from .recording_log import failure_reason, ffmpeg_diagnostics
 from .recording_strategy import RecordingStrategy, interval_workspace, retry_file_operation, run_ffmpeg, write_media
 
 T = TypeVar("T")
@@ -48,6 +50,7 @@ class LiveStreamRecorder:
         self.output_started = False
         self.recheck_after_edit = False
         self.capture_finished = asyncio.Event()
+        self._refresh_task = None
         self.auto_stop_requested = False
 
         self.user_config = self.settings.user_config
@@ -150,15 +153,15 @@ class LiveStreamRecorder:
         return full_filename
 
     def _get_output_dir(self, stream_info: StreamData) -> str:
-        if self.recording.recording_dir and not self.recording.custom_dir and self.user_config.get("folder_name_time"):
-            current_date = datetime.today().strftime("%Y-%m-%d")
-            if current_date not in self.recording.recording_dir:
-                self.recording.recording_dir = None
-
-        if self.recording.recording_dir:
-            return self.recording.recording_dir
-
         now = datetime.today().strftime("%Y-%m-%d_%H-%M-%S")
+        cached = self.recording.recording_dir
+        if cached and self.recording.custom_dir:
+            return cached
+        if cached and (not self.user_config.get("folder_name_time") or now[:10] in cached):
+            if Path(cached).is_dir():
+                return cached
+            logger.warning("原自动录制目录不可用，按当前保存路径重新生成：{}", cached)
+
         output_dir = self.output_dir.rstrip("/").rstrip("\\")
         if self.user_config.get("folder_name_platform"):
             output_dir = os.path.join(output_dir, stream_info.platform)
@@ -363,27 +366,28 @@ class LiveStreamRecorder:
             logger.debug(f"Failed to update UI: {e}")
 
     @property
-    def is_flv_preferred_platform(self):
+    def prefers_hls(self):
+        return self.user_config.get("default_live_source") != "FLV"
+
+    @property
+    def is_douyin_or_tiktok(self):
         return self.platform_key in {"douyin", "tiktok"}
 
     def _select_source_url(self, stream_info: StreamData):
-        if (
-            stream_info.flv_url
-            and self.user_config.get("default_live_source") != "HLS"
-            and self.is_flv_preferred_platform
-        ):
-            codec = utils.get_query_params(stream_info.flv_url, "codec")
-            if codec and codec[0] == "h265":
+        hls = stream_info.m3u8_url
+        if not hls and self._looks_like_hls_source(stream_info.record_url):
+            hls = stream_info.record_url
+        flv = stream_info.flv_url
+        if self.prefers_hls and hls:
+            return hls
+        if flv and not self.prefers_hls:
+            if hls and self.is_douyin_or_tiktok and "h265" in parse_qs(urlsplit(flv).query).get("codec", []):
                 logger.warning("FLV is not supported for h265 codec, use HLS source instead")
-            else:
-                return stream_info.flv_url
+                return hls
+            return flv
+        return stream_info.record_url or hls or flv
 
-        return stream_info.record_url
-
-    def _get_record_url(self, stream_info: StreamData):
-
-        url = self._select_source_url(stream_info)
-
+    def _normalize_record_url(self, url: str):
         http_record_list = ["shopee", "migu"]
         if self.user_config.get("force_https_recording") and url.startswith("http://"):
             url = url.replace("http://", "https://")
@@ -392,13 +396,120 @@ class LiveStreamRecorder:
             url = url.replace("https://", "http://")
         return url
 
+    def _can_retry_input(self):
+        rec = self.recording
+        manager = self.services.recording_manager
+        return (
+            self.services.recording_enabled and manager.active_recorders.get(rec.rec_id) is self
+            and rec.monitor_status and rec.is_recording and not rec.paused_today and not rec.force_stop
+            and not self.should_stop and not self.auto_stop_requested and not self.recheck_after_edit
+        )
+
+    async def _recording_sources(self, stream_info, first_url):
+        if self._looks_like_hls_source(first_url) or (
+            stream_info.m3u8_url and first_url == self._normalize_record_url(stream_info.m3u8_url)
+        ):
+            first_kind = "hls"
+        else:
+            first_kind = "flv" if stream_info.flv_url or ".flv" in first_url.lower() else "stream"
+        preferred_kind = "hls" if self.prefers_hls else "flv"
+        yield first_kind, first_url
+        if not self._can_retry_input() or not first_url.startswith(("https://", "http://")):
+            return
+        if not (
+            stream_info.flv_url or stream_info.m3u8_url or (stream_info.extra or {}).get("backup_url_list")
+            or (stream_info.extra or {}).get("backup_sources")
+        ):
+            return
+
+        self.recording.status_info = RecordingStatus.PREPARING_RECORDING
+        self.recording.start_time = None
+        self.recording_start_time = 0
+        self.services.broadcast_card_update(self.recording)
+        refreshed = None
+        logger.info("首次打开输入流失败，重新获取直播地址：主播={}", self.recording.streamer_name)
+        try:
+            self._refresh_task = asyncio.create_task(self.fetch_stream())
+            refreshed = await asyncio.wait_for(self._refresh_task, timeout=15)
+        except asyncio.CancelledError:
+            if self.should_stop:
+                return
+            raise
+        except Exception as exc:
+            logger.warning("刷新直播地址失败，检查已有备用线路：{}", type(exc).__name__)
+        finally:
+            self._refresh_task = None
+        if not self._can_retry_input():
+            return
+        if refreshed and not refreshed.is_live:
+            status = (refreshed.extra or {}).get("room_status")
+            if status == "offline" or (not status and refreshed.is_live is False):
+                return
+            refreshed = None
+        if refreshed:
+            before, after = stream_info.extra or {}, refreshed.extra or {}
+            if any(
+                before.get(k) and after.get(k) and before[k] != after[k]
+                for k in ("douyin_sec_uid", "platform_user_id")
+            ):
+                logger.warning("刷新后主播身份变化，取消换线：{}", self.recording.rec_id)
+                return
+            self.set_preview_url(refreshed)
+
+        original_host = urlsplit(first_url).hostname
+        seen = {first_url}
+        candidates = []
+        for info in (refreshed, stream_info):
+            if not info:
+                continue
+            extra = info.extra or {}
+            sources = [("flv", info.flv_url), ("hls", info.m3u8_url), *extra.get("backup_sources", [])]
+            for url in [info.record_url, *(extra.get("backup_url_list") or [])]:
+                if isinstance(url, str) and url not in (info.flv_url, info.m3u8_url):
+                    sources.append(("flv" if ".flv" in url.lower() else first_kind, url))
+            for kind, url in sources:
+                if not url or not url.startswith(("http://", "https://")):
+                    continue
+                if self._looks_like_hls_source(url):
+                    kind = "hls"
+                url = self._normalize_record_url(url)
+                if url in seen:
+                    continue
+                try:
+                    parts = urlsplit(url)
+                except ValueError:
+                    continue
+                if not parts.hostname:
+                    continue
+                if (
+                    kind == "flv" and self.is_douyin_or_tiktok
+                    and "h265" in parse_qs(parts.query).get("codec", [])
+                ):
+                    continue
+                seen.add(url)
+                candidates.append((kind, url))
+        # A refresh can provide the preferred format even when the initial lookup had only one format.
+        candidates.sort(key=lambda item: (item[0] != preferred_kind, urlsplit(item[1]).hostname == original_host))
+        if refreshed and not candidates and refreshed.record_url and (
+            first_url == self._normalize_record_url(refreshed.record_url)
+        ):
+            candidates.append((first_kind, first_url))
+        for candidate in candidates:
+            if not self._can_retry_input():
+                return
+            yield candidate
+
     def set_preview_url(self, stream_info: StreamData):
         self.recording.preview_url = stream_info.m3u8_url or stream_info.flv_url
 
-    def _get_record_format(self, stream_info: StreamData):
+    def _get_record_format(self, stream_info: StreamData, source_url: str):
         use_flv_record = ["shopee"]
         if stream_info.flv_url:
-            if self.platform_key in use_flv_record or self.recording.flv_use_direct_download:
+            if (
+                source_url == stream_info.flv_url and source_url != stream_info.m3u8_url
+                and not self._looks_like_hls_source(source_url)
+                and (self.platform_key in use_flv_record or self.recording.flv_use_direct_download)
+            ):
                 self.save_format = "flv"
                 self.segment_record = False
                 return self.save_format, True
@@ -496,6 +607,7 @@ class LiveStreamRecorder:
             try:
                 converted_path = await task
                 if converted_path:
+                    self.failed_segments.discard(source_path)
                     converted_outputs.append(converted_path)
                 else:
                     self.failed_segments.add(source_path)
@@ -510,7 +622,7 @@ class LiveStreamRecorder:
         return converted_outputs
 
     async def fetch_stream(self, *, priority=False) -> StreamData | None:
-        logger.info(f"Live URL: {self.live_url}")
+        logger.info("获取直播流：主播={}，平台={}", self.recording.streamer_name, self.platform_key)
         total_attempts = 1 if self.platform_key == "kuaishou" else self._get_status_check_attempts()
         last_stream_info = None
 
@@ -600,7 +712,8 @@ class LiveStreamRecorder:
             self.recording.is_recording = False
             self.recording.force_stop = False
             return
-        self.save_format, use_direct_download = self._get_record_format(stream_info)
+        source_url = self._select_source_url(stream_info)
+        self.save_format, use_direct_download = self._get_record_format(stream_info, source_url)
         if self.strategy.hourly:
             self.segment_record = False
         requested_save_format = self.save_format
@@ -610,7 +723,7 @@ class LiveStreamRecorder:
         self.capture_failed = False
         filename = self._get_filename(stream_info)
         self.output_dir = self._get_output_dir(stream_info)
-        record_url = self._get_record_url(stream_info)
+        record_url = self._normalize_record_url(source_url)
         self.set_preview_url(stream_info)
 
         if self.should_capture_as_ts_for_requested_format(
@@ -665,7 +778,7 @@ class LiveStreamRecorder:
                 self._write_streamer_info(stream_info)
 
             if use_direct_download:
-                logger.info(f"Use Direct Downloader to Download FLV Stream: {record_url}")
+                logger.info("Use Direct Downloader to Download FLV Stream: {}", urlsplit(record_url).hostname)
                 headers = {}
                 header_params = self.get_headers_params(record_url, self.platform_key)
                 if header_params:
@@ -685,28 +798,8 @@ class LiveStreamRecorder:
                     self.user_config.get("custom_script_command"),
                 )
             else:
-                ffmpeg_builder = ffmpeg_builders.create_builder(
-                    self.save_format,
-                    record_url=record_url,
-                    proxy=self.proxy,
-                    segment_record=self.segment_record,
-                    segment_time=self.segment_time,
-                    full_path=save_path,
-                    headers=self.get_headers_params(record_url, self.platform_key),
-                    platform_key=self.platform_key,
-                    video_bitrate=self.video_bitrate,
-                )
-                ffmpeg_command = ffmpeg_builder.build_command()
-                if self.strategy.limit:
-                    ffmpeg_command[-1:-1] = ["-t", str(self.strategy.limit)]
-                ffmpeg_command[-1:-1] = ["-progress", "pipe:1"]
                 capture = self.start_ffmpeg(
-                    stream_info.anchor_name,
-                    self.live_url,
-                    record_url,
-                    ffmpeg_command,
-                    self.save_format,
-                    None if self.strategy.hourly else target,
+                    stream_info, record_url, save_path, None if self.strategy.hourly else target,
                     self.user_config.get("custom_script_command"),
                 )
             task = asyncio.create_task(capture)
@@ -733,7 +826,7 @@ class LiveStreamRecorder:
             # not manually stopped
             recording_duration = time.time() - self.recording_start_time
             if recording_duration > self.min_valid_recording_duration:
-                if self.services.recording_enabled and not self.is_flv_preferred_platform:
+                if self.services.recording_enabled and not self.is_douyin_or_tiktok:
                     self.services.run_coro(self.services.recording_manager.check_if_live(self.recording))
             else:
                 self.recording.status_info = RecordingStatus.RECORDING_ERROR
@@ -754,67 +847,46 @@ class LiveStreamRecorder:
                 del tail[:-max_bytes]
         return bytes(tail)
 
-    async def start_ffmpeg(
-        self,
-        record_name: str,
-        live_url: str,
-        record_url: str,
-        ffmpeg_command: list,
-        save_type: str,
-        conversion_target_format: str | None,
-        script_command: str | None = None,
-    ) -> bool:
-        """
-        The child process executes ffmpeg for recording
-        """
+    async def _capture_source(
+        self, record_url, save_file_path, conversion_target_format, delete_original_after_conversion
+    ):
+        ffmpeg_builder = ffmpeg_builders.create_builder(
+            self.save_format,
+            record_url=record_url,
+            proxy=self.proxy,
+            segment_record=self.segment_record,
+            segment_time=self.segment_time,
+            full_path=save_file_path,
+            headers=self.get_headers_params(record_url, self.platform_key),
+            platform_key=self.platform_key,
+            video_bitrate=self.video_bitrate,
+        )
+        ffmpeg_command = ffmpeg_builder.build_command()
+        if self.strategy.limit:
+            ffmpeg_command[-1:-1] = ["-t", str(self.strategy.limit)]
+        ffmpeg_command[-1:-1] = ["-progress", "pipe:1"]
+        if self.segment_record:
+            prefix, extension = save_file_path.rsplit("_%03d.", 1)
+            ffmpeg_command[-1] = prefix.replace("%", "%%") + "_%03d." + extension
 
-        logger.info(f"Starting ffmpeg recording - recorder id: {id(self)}, rec_id: {self.recording.rec_id}")
-        if self.should_stop or self.recording.paused_today:
-            self.log.add(self.recording, "paused", self.stop_reason)
-            self.recording.is_recording = False
-            self.recording.force_stop = False
-            await self.remove_active_recorder()
-            return False
-        self.auto_stop_requested = False
-        runtime_task = asyncio.current_task()
-        self.services.recording_manager.register_runtime_task(runtime_task)
-        process = None
-        stderr_task = None
-        progress_task = None
-
+        process = stderr_task = progress_task = None
+        stalled_recording = False
         try:
-            save_file_path = ffmpeg_command[-1]
-            stalled_recording = False
-            valid_output = True
-            if self.segment_record:
-                prefix, extension = save_file_path.rsplit("_%03d.", 1)
-                ffmpeg_command[-1] = prefix.replace("%", "%%") + "_%03d." + extension
-            delete_original_after_conversion = self.should_delete_original_after_conversion(
-                self.user_config.get("delete_original", False),
-                self.uses_temporary_ts_capture,
+            ffmpeg_command[0] = ffmpeg_executable()
+            process = await asyncio.create_subprocess_exec(
+                *ffmpeg_command,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                startupinfo=self.subprocess_start_info,
             )
-
-            try:
-                process = await asyncio.create_subprocess_exec(
-                    *ffmpeg_command,
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    startupinfo=self.subprocess_start_info,
-                )
-            except FileNotFoundError:
-                logger.error("FFmpeg executable not found: {}", ffmpeg_command[0])
-                self.log.add(self.recording, "error", "ffmpeg_missing")
-                self._handle_recording_error(record_name, self._["no_ffmpeg_tip"], duration=4000)
-                return False
             stderr_task = asyncio.create_task(self._capture_stream_tail(process.stderr))
             progress_task = asyncio.create_task(self._capture_stream_tail(process.stdout))
 
             self.services.process_manager.add_process(process)
             self.recording.status_info = RecordingStatus.RECORDING
             self.recording.record_url = record_url
-            logger.info(f"Recording in Progress: {live_url}")
-            logger.log("STREAM", f"Recording Stream URL: {record_url}")
+            self.recording.start_time = datetime.now()
             self.recording_start_time = time.time()
             last_output_marker = None
             last_output_at = self.recording_start_time
@@ -841,7 +913,8 @@ class LiveStreamRecorder:
                     and time.time() - last_output_at > self.STALL_TIMEOUT_SECONDS
                 ):
                     logger.warning(
-                        f"Recording output stalled for {self.STALL_TIMEOUT_SECONDS}s, stopping recorder: {live_url}"
+                        "Recording output stalled for {}s, stopping recorder: {}",
+                        self.STALL_TIMEOUT_SECONDS, self.recording.rec_id,
                     )
                     self.auto_stop_requested = True
                     stalled_recording = True
@@ -853,7 +926,7 @@ class LiveStreamRecorder:
                     or self.recording.force_stop
                     or not self.services.recording_enabled
                 ):
-                    logger.info(f"Preparing to End Recording: {live_url}")
+                    logger.info(f"Preparing to End Recording: {self.recording.rec_id}")
                     self.recording.is_recording = False
                     try:
                         if os.name == "nt":
@@ -874,7 +947,7 @@ class LiveStreamRecorder:
 
                         await asyncio.wait_for(process.wait(), timeout=15.0)
                     except asyncio.TimeoutError:
-                        logger.warning(f"FFmpeg process did not exit gracefully, forcing termination: {live_url}")
+                        logger.warning("FFmpeg did not exit gracefully, forcing termination: {}", self.recording.rec_id)
                         process.kill()
                         await process.wait()
 
@@ -882,29 +955,109 @@ class LiveStreamRecorder:
                     break
 
                 if process.returncode is not None:
-                    logger.info(f"Exit loop recording (normal 0 | abnormal 1): code={process.returncode}, {live_url}")
-                    self.recording.is_recording = False
                     break
 
                 await asyncio.sleep(1)
 
             await process.wait()
-            stderr = await stderr_task
-            return_code = process.returncode
-            self.capture_failed = return_code not in (0, 255)
+            elapsed = last_output_at - self.recording_start_time
+            return process.returncode, await stderr_task, await progress_task, stalled_recording, elapsed
+        finally:
+            if process is not None and process.returncode is None:
+                try:
+                    process.kill()
+                    await process.wait()
+                except ProcessLookupError:
+                    pass
+            if stderr_task is not None:
+                await asyncio.gather(stderr_task, return_exceptions=True)
+            if progress_task is not None:
+                await asyncio.gather(progress_task, return_exceptions=True)
+            if process is not None:
+                with suppress(ValueError):
+                    self.services.process_manager.ffmpeg_processes.remove(process)
+
+    async def start_ffmpeg(
+        self,
+        stream_info: StreamData,
+        record_url: str,
+        save_file_path: str,
+        conversion_target_format: str | None,
+        script_command: str | None = None,
+    ) -> bool:
+        record_name = stream_info.anchor_name
+        save_type = self.save_format
+        logger.info(f"Starting ffmpeg recording - recorder id: {id(self)}, rec_id: {self.recording.rec_id}")
+        if self.should_stop or self.recording.paused_today:
+            self.log.add(self.recording, "paused", self.stop_reason)
+            self.recording.is_recording = False
+            self.recording.force_stop = False
+            await self.remove_active_recorder()
+            return False
+        self.auto_stop_requested = False
+        runtime_task = asyncio.current_task()
+        self.services.recording_manager.register_runtime_task(runtime_task)
+        try:
+            delete_original_after_conversion = self.should_delete_original_after_conversion(
+                self.user_config.get("delete_original", False),
+                self.uses_temporary_ts_capture,
+            )
+
+            attempt = 0
+            async for kind, url in self._recording_sources(stream_info, record_url):
+                attempt += 1
+                host = urlsplit(url).hostname
+                logger.info("录制输入：主播={}，尝试={}，格式={}，节点={}", record_name, attempt, kind, host)
+                logger.log("STREAM", "Recording source: {} {} {}", self.recording.rec_id, kind, host)
+                if attempt > 1 and self.strategy.limit:
+                    self.strategy.state["current"]["started"] = time.time()
+                    if not await self.services.recording_manager.persist_recordings():
+                        raise OSError("Cannot save recording progress")
+                    if not self._can_retry_input():
+                        break
+                try:
+                    return_code, stderr, progress, stalled_recording, elapsed = await self._capture_source(
+                        url, save_file_path, conversion_target_format, delete_original_after_conversion
+                    )
+                except FileNotFoundError:
+                    logger.error("FFmpeg executable not found")
+                    self.log.add(self.recording, "error", "ffmpeg_missing")
+                    self._handle_recording_error(record_name, self._["no_ffmpeg_tip"], duration=4000)
+                    return False
+                if return_code in (0, 255) or self.should_stop:
+                    break
+                logger.warning(
+                    "FFmpeg 录制异常：主播={}，尝试={}，格式={}，节点={}，退出码={}\n{}",
+                    record_name, attempt, kind, host, return_code, ffmpeg_diagnostics(stderr),
+                )
+                if (
+                    not self._can_retry_input() or self.output_started or self._get_output_files(save_file_path)
+                    or not re.search(
+                        rb"error opening input|failed to open (?:input|segment)|error when loading first segment|"
+                        rb"HTTP error [45]\d\d|server returned [45]\d\d|connection (?:refused|timed out|reset)|"
+                        rb"failed to resolve hostname|TLS handshake failed|certificate verification failed",
+                        stderr, re.IGNORECASE,
+                    )
+                ):
+                    break
+
+            self.recording.is_recording = False
+            self.capture_failed = return_code not in (0, 255) and not self.should_stop
             valid_output = self._cleanup_invalid_output_files(save_file_path)
             # The last segment was excluded while FFmpeg held it open, even if the stream later failed.
-            segmented_mp4 = self.segment_record and conversion_target_format == "mp4"
-            if valid_output and segmented_mp4:
+            check_ts = conversion_target_format == "mp4" and (
+                self.segment_record or (self.capture_failed and self.save_format == "ts")
+            )
+            if valid_output and check_ts:
                 logger.info(
-                    "分段录制结束，检查剩余 TS：主播={}，退出码={}，文件={}",
+                    "录制结束，检查剩余 TS：主播={}，退出码={}，文件={}",
                     self.recording.streamer_name, return_code, save_file_path,
                 )
                 self._queue_output_conversions(
                     save_file_path, conversion_target_format, delete_original_after_conversion
                 )
-            readings = re.findall(rb"out_time_us=(\d+)", await progress_task)
-            seconds = int(readings[-1]) / 1_000_000 if readings else last_output_at - self.recording_start_time
+            readings = re.findall(rb"out_time_us=(\d+)", progress)
+            seconds = int(readings[-1]) / 1_000_000 if readings else elapsed
             if self.strategy.limit:
                 seconds = await self.strategy.finish(seconds if valid_output else 0)
             failure = None
@@ -915,11 +1068,8 @@ class LiveStreamRecorder:
             await self.remove_active_recorder()
 
             if self.capture_failed:
-                error_output = stderr.decode(errors="replace").strip()
-                if error_output:
-                    logger.error(f"FFmpeg Stderr Output: {error_output.splitlines()[-1]}")
-                if not self.recording.is_recording:
-                    self._handle_recording_error(record_name, self._["record_stream_error"])
+                logger.error("FFmpeg 录制失败：主播={}，共尝试 {} 次，退出码={}", record_name, attempt, return_code)
+                self._handle_recording_error(record_name, self._["record_stream_error"])
 
             if not self.capture_failed:
                 if not self.strategy.limit and not self.recording.is_recording:
@@ -944,7 +1094,7 @@ class LiveStreamRecorder:
                 script_save_type = save_type
 
                 if conversion_target_format:
-                    if not segmented_mp4:
+                    if not check_ts:
                         self._queue_output_conversions(
                             save_file_path, conversion_target_format, delete_original_after_conversion
                         )
@@ -976,18 +1126,14 @@ class LiveStreamRecorder:
             self._handle_recording_error(record_name, self._["record_stream_error"], duration=4000)
             return False
         finally:
-            if process is not None and process.returncode is None:
-                try:
-                    process.kill()
-                    await process.wait()
-                except ProcessLookupError:
-                    pass
-            if stderr_task is not None:
-                await asyncio.gather(stderr_task, return_exceptions=True)
-            if progress_task is not None:
-                await asyncio.gather(progress_task, return_exceptions=True)
             if self.segment_conversion_tasks:
                 await self._drain_output_conversion_tasks(wait_for_all=True)
+            if conversion_target_format == "mp4" and not self.strategy.hourly:
+                for source in self.failed_segments:
+                    if Path(source).suffix.lower() == ".ts":
+                        self.services.recording_manager.schedule_recovery(
+                            [Path(source).absolute()], keep_original=not delete_original_after_conversion
+                        )
             self.services.recording_manager.unregister_runtime_task(runtime_task)
             await self.remove_active_recorder()
             if not self.recording.is_recording:
@@ -1113,7 +1259,7 @@ class LiveStreamRecorder:
                 raise OSError("原片为空")
             if dest.exists():
                 raise FileExistsError(f"目标文件已存在：{dest}")
-            if self.segment_record and source.suffix.lower() == ".ts" and target_format == "mp4":
+            if source.suffix.lower() == ".ts" and target_format == "mp4":
                 async with interval_workspace(dest.parent) as work:
                     temporary = Path(work) / "segment.mp4"
                     command = self._build_conversion_command(source_file_path, target_format, str(temporary))
@@ -1275,8 +1421,8 @@ class LiveStreamRecorder:
 
             self.recording.status_info = RecordingStatus.RECORDING
             self.recording.record_url = record_url
-            logger.info(f"Direct Downloading: {live_url}")
-            logger.log("STREAM", f"Direct Download Stream URL: {record_url}")
+            logger.info("Direct Downloading: {}", self.recording.rec_id)
+            logger.log("STREAM", "Direct Download Stream host: {}", urlsplit(record_url).hostname)
             self.recording_start_time = time.time()
             last_output_size = 0
             last_output_at = self.recording_start_time
@@ -1307,7 +1453,7 @@ class LiveStreamRecorder:
                     or not self.services.recording_enabled
                     or (self.strategy.limit and time.time() - self.recording_start_time >= self.strategy.limit)
                 ):
-                    logger.info(f"Prepare to end direct download: {live_url}")
+                    logger.info("Prepare to end direct download: {}", self.recording.rec_id)
                     self.recording.is_recording = False
                     await self.direct_downloader.stop_download()
                     self.recording.force_stop = False
@@ -1407,7 +1553,7 @@ class LiveStreamRecorder:
 
     def request_stop(self, reason="edited"):
         self.stop_reason = reason
-        logger.info(f"Stop requested for recorder: {self.recording.url}, rec_id: {self.recording.rec_id}")
+        logger.info("Stop requested for recorder: {}", self.recording.rec_id)
         logger.info(f"Recorder instance details - id: {id(self)}, recording: {self.recording.title}")
 
         if self.recheck_after_edit and not self.should_stop and not self.strategy.limit and self.recording_start_time:
@@ -1416,5 +1562,7 @@ class LiveStreamRecorder:
             self.recording.start_time = None
         old_value = self.should_stop
         self.should_stop = True
+        if refresh := self._refresh_task:
+            refresh.get_loop().call_soon_threadsafe(refresh.cancel)
 
         logger.info(f"Set should_stop from {old_value} to {self.should_stop} for recorder: {self.recording.rec_id}")

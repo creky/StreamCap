@@ -111,6 +111,22 @@ class ChromeBrowser:
             roots = ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")
             paths = (Path(os.environ[k]) / "Google/Chrome/Application/chrome.exe" for k in roots if k in os.environ)
             chrome = next((path for path in paths if path.is_file()), None)
+            if not chrome and os.name == "nt":
+                import winreg
+
+                key = r"Software\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe"
+                for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                    for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+                        with suppress(OSError), winreg.OpenKey(hive, key, 0, winreg.KEY_READ | view) as entry:
+                            value, kind = winreg.QueryValueEx(entry, "")
+                            if kind not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ):
+                                continue
+                            path = Path(os.path.expandvars(value).strip('"'))
+                            if path.is_absolute() and path.name.lower() == "chrome.exe" and path.is_file():
+                                chrome = path
+                                break
+                    if chrome:
+                        break
             if not chrome:
                 logger.warning("[CDP] 未找到 Chrome，跳过浏览器解析")
                 return None

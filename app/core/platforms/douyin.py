@@ -15,6 +15,40 @@ from streamget.utils import handle_proxy_addr
 from ...utils.logger import logger
 
 
+def douyin_backup_urls(room, stream):
+    # StreamGet selects a quality from the URL maps. Keep only the matching SDK rendition.
+    urls = room.get("stream_url") or room.get("streamUrl") or {}
+    sdk = urls.get("live_core_sdk_data") or urls.get("liveCoreSdkData") or {}
+    pull = sdk.get("pull_data") or sdk.get("pullData") or {}
+    raw = pull.get("stream_data") or pull.get("streamData")
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return []
+    renditions = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(renditions, dict):
+        return []
+    selected = {url.partition("?")[0] for url in (stream.flv_url, stream.m3u8_url) if url}
+    for rendition in renditions.values():
+        main = rendition.get("main") if isinstance(rendition, dict) else None
+        if not isinstance(main, dict) or not any(
+            isinstance(main.get(key), str) and main[key].partition("?")[0] in selected for key in ("flv", "hls")
+        ):
+            continue
+        backup = rendition.get("backup") or []
+        if isinstance(backup, dict):
+            backup = [backup] if "flv" in backup or "hls" in backup else backup.values()
+        elif not isinstance(backup, list):
+            return []
+        return [
+            (kind, entry[kind]) for entry in backup if isinstance(entry, dict)
+            for kind in ("flv", "hls") if isinstance(entry.get(kind), str) and entry[kind]
+        ]
+    return []
+
+
 class DouyinLiveStream(BaseDouyinLiveStream):
     _states = weakref.WeakKeyDictionary()
 

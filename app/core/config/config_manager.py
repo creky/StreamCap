@@ -56,11 +56,22 @@ class ConfigManager:
         self._init_config(self.default_config_path, default_config)
 
     def init_user_config(self):
-        if os.path.exists(self.user_config_path) and (
-            (getattr(sys, "frozen", False) and sys.platform == "win32") or self.load_user_config()
-        ):
+        if not os.path.exists(self.user_config_path):
+            shutil.copy(self.default_config_path, self.user_config_path)
+        config = self.load_user_config()
+        if not config and not (getattr(sys, "frozen", False) and sys.platform == "win32"):
+            shutil.copy(self.default_config_path, self.user_config_path)
+            config = self.load_user_config()
+        if not config or config.get("hls_default_migrated"):
             return
-        shutil.copy(self.default_config_path, self.user_config_path)
+        # Older versions stored the default and an explicit FLV choice identically.
+        config.update(default_live_source="HLS", hls_default_migrated=True)
+        try:
+            self._write_config(self.user_config_path, json.dumps(config, ensure_ascii=False, indent=4))
+        except OSError as exc:
+            logger.warning("保存直播源偏好失败，暂时沿用原配置：{}", exc)
+            return
+        logger.info("已将旧版默认直播源迁移为 HLS")
 
     def init_cookies_config(self):
         cookies_config = {}
@@ -95,7 +106,11 @@ class ConfigManager:
             return {}
 
     def load_default_config(self):
-        return self._load_config(self.default_config_path, "An error occurred while loading default config")
+        defaults = self._load_config(self.default_config_path, "An error occurred while loading default config")
+        # Windows upgrades preserve the original config/default_settings.json beside the executable.
+        if defaults and not defaults.get("hls_default_migrated"):
+            defaults.update(default_live_source="HLS", hls_default_migrated=True)
+        return defaults
 
     def load_user_config(self):
         return self._load_config(self.user_config_path, "An error occurred while loading user config")
@@ -125,28 +140,27 @@ class ConfigManager:
     _write_lock = threading.Lock()
 
     @staticmethod
+    def _write_config(config_path, content):
+        with ConfigManager._write_lock:
+            dir_name = os.path.dirname(config_path)
+            fd, tmp_path = tempfile.mkstemp(suffix=".tmp", prefix=".cfg_", dir=str(dir_name))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(content)
+                os.replace(tmp_path, config_path)
+            except BaseException:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
+
+    @staticmethod
     async def _save_config(config_path, config, success_message, error_message):
         """Save configuration to a JSON file (thread-safe, atomic write)."""
         try:
             content = json.dumps(config, ensure_ascii=False, indent=4)
-
-            def _write_sync():
-                with ConfigManager._write_lock:
-                    dir_name = os.path.dirname(config_path)
-                    fd, tmp_path = tempfile.mkstemp(suffix=".tmp", prefix=".cfg_", dir=str(dir_name))
-                    try:
-                        with os.fdopen(fd, "w", encoding="utf-8") as f:
-                            f.write(content)
-                        os.replace(tmp_path, config_path)
-                    except BaseException:
-                        # Clean up temp file on failure.
-                        try:
-                            os.unlink(tmp_path)
-                        except OSError:
-                            pass
-                        raise
-
-            await asyncio.to_thread(_write_sync)
+            await asyncio.to_thread(ConfigManager._write_config, config_path, content)
             logger.info(success_message)
             return True
         except Exception as e:

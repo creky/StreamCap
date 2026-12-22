@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from ...messages import desktop_notify, message_pusher
 from ...models.recording.recording_model import Recording
 from ...models.recording.recording_status_model import RecordingStatus
+from ...scripts.ffmpeg_install import check_ffmpeg_installed
 from ...utils import utils
 from ...utils.logger import logger
 from ..platforms.douyin import DouyinLiveStream
@@ -17,7 +18,7 @@ from ..platforms.kuaishou import KuaishouLoginError, KuaishouRateLimitError, Kua
 from ..platforms.platform_handlers import get_platform_info
 from ..platforms.stream_cdp import StreamBrowser
 from ..runtime.process_manager import BackgroundService
-from .interval_recovery import recover_recordings
+from .interval_recovery import recover_recordings, retry_recordings
 from .kuaishou_monitor import KuaishouCooldownError, KuaishouMonitor
 from .platform_directories import platform_directories, rotate_platform_directories
 from .recording_log import RecordingLog, failure_reason
@@ -34,6 +35,7 @@ class RecordingManager:
         self.log = RecordingLog()
         self.started_at_ns = time.time_ns()
         self.recovery_task = None
+        self.recovery_lock = asyncio.Lock()
         self._recordings_save_lock = asyncio.Lock()
         self.settings = services.settings_config
         self.loop_time_seconds = None
@@ -102,6 +104,23 @@ class RecordingManager:
             return False
         self.services.run_coro(self.resolve_recording_identities([rec.to_dict() for rec in recordings]))
         return True
+
+    def schedule_recovery(self, paths, *, author=None, keep_original=False, attempt=0, preferred_name=None):
+        delays = (60, 300)
+        if attempt >= len(delays) or not self.services.recording_enabled:
+            return
+        scheduled = time.time_ns()
+
+        def start():
+            if not self.services.recording_enabled or self._deferred_checks is not None:
+                return
+            task = asyncio.create_task(
+                retry_recordings(self, paths, author, keep_original, attempt + 1, scheduled, preferred_name)
+            )
+            self.register_runtime_task(task)
+
+        # A sleeping retry must not block shutdown or platform directory rotation.
+        asyncio.get_running_loop().call_later(delays[attempt], start)
 
     def register_runtime_task(self, task: asyncio.Task | None):
         if task is None or task in self.active_runtime_tasks:
@@ -580,11 +599,14 @@ class RecordingManager:
         if not RecordingManager.is_periodic_task_running():
             logger.info(f"Initializing periodic live check task with interval: {interval}s")
             RecordingManager._periodic_task = asyncio.create_task(periodic_check())
-            if self.recovery_task is None:
-                self.recovery_task = asyncio.create_task(recover_recordings(self, self.started_at_ns))
-                self.register_runtime_task(self.recovery_task)
+            await self.start_recovery()
         else:
             logger.info("Periodic live check task already running globally, skipping initialization")
+
+    async def start_recovery(self):
+        if await check_ffmpeg_installed() and self.recovery_task is None:
+            self.recovery_task = asyncio.create_task(recover_recordings(self, self.started_at_ns))
+            self.register_runtime_task(self.recovery_task)
 
     @staticmethod
     def in_schedule(recording: Recording) -> bool:
@@ -761,6 +783,10 @@ class RecordingManager:
                 return
             if platform_key != "kuaishou":
                 room_status = None
+            if room_status == "page_error":
+                failure = ("check_error", "kuaishou_page_error", "")
+                recording.status_info = RecordingStatus.LIVE_STATUS_CHECK_ERROR
+                return
             if room_status == "cooldown":
                 recording.status_info = RecordingStatus.KUAISHOU_COOLDOWN
                 return

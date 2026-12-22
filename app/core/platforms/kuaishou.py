@@ -42,6 +42,22 @@ class KuaishouPageError(ValueError):
     pass
 
 
+def decode_page_state(state: str, offset: int) -> dict:
+    decoder = json.JSONDecoder()
+    try:
+        return decoder.raw_decode(state, offset)[0]
+    except json.JSONDecodeError as exc:
+        if not state.startswith("undefined", exc.pos):
+            raise
+    # Preserve quoted text and escapes. Only replace JavaScript's unquoted undefined values.
+    data = re.sub(
+        r'"(?:[^"\\]|\\.)*"|\bundefined(?=\s*[,}\]])',
+        lambda match: "null" if match[0] == "undefined" else match[0],
+        state[offset:],
+    )
+    return decoder.raw_decode(data)[0]
+
+
 class KuaishouTimeoutError(KuaishouPageError):
     pass
 
@@ -211,7 +227,7 @@ def _profile_state(response: httpx.Response, report) -> dict | None:
         report("WARNING", "缺少主页状态数据", "尝试电脑直播间")
         return None
     try:
-        data, _ = json.JSONDecoder().raw_decode(html, state.end())
+        data = decode_page_state(html, state.end())
     except ValueError as exc:
         report("WARNING", f"主页 JSON 解析失败 异常={type(exc).__name__} 原因={exc}", "尝试电脑直播间")
         return None
@@ -367,7 +383,7 @@ class KuaishouLiveStream(KwaiLiveStream):
                 check_error_page(html, response.headers.get("Retry-After"))
                 raise KuaishouPageError("快手直播页缺少直播间数据，无法确认开播状态")
             try:
-                room_data, _ = json.JSONDecoder().raw_decode(initial_state, room.end())
+                room_data = decode_page_state(initial_state, room.end())
             except json.JSONDecodeError as exc:
                 raise KuaishouPageError("快手直播间数据解析失败") from exc
 

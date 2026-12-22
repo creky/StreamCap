@@ -1,135 +1,147 @@
 import asyncio
+import hashlib
 import os
 import platform
 import re
+import shutil
 import subprocess
+import tempfile
 import zipfile
+from functools import cache
 from pathlib import Path
 
 import httpx
 
-from ..core.runtime.paths import user_data_dir
+from ..core.runtime.paths import user_data_dir, windows_ffmpeg_dir
 from ..utils.logger import logger
 from ..utils.utils import get_startup_info
 
 current_platform = platform.system()
-execute_dir = str(user_data_dir)
-ffmpeg_path = os.path.join(execute_dir, "ffmpeg")
 startupinfo = get_startup_info()
 
 
-async def unzip_file(zip_path: str | Path, extract_to: str | Path, delete: bool = True) -> None:
-    if not os.path.exists(extract_to):
-        os.makedirs(extract_to, exist_ok=True)
+FFMPEG_RELEASE = "9.1"
+FFMPEG_SHA256 = "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
+RELEASES = "https://github.com/GyanD/codexffmpeg/releases/download"
 
-    loop = asyncio.get_running_loop()
+
+def ffmpeg_version(executable="ffmpeg"):
     try:
-        await loop.run_in_executor(None, _sync_unzip, zip_path, extract_to)
-        logger.debug(f"Compressed file decompression completed: {zip_path}")
-    except Exception as e:
-        logger.error(f"Failed to decompress the compressed file: {e}")
-        raise Exception("Failed to decompress the compressed file")
-
-    if delete and os.path.exists(zip_path):
-        os.remove(zip_path)
-
-
-def _sync_unzip(zip_path: str | Path, extract_to: str | Path) -> None:
-    if not zipfile.is_zipfile(zip_path):
-        os.remove(zip_path)
-        logger.error(f"The file is not a valid ZIP file: {zip_path}")
-        raise ValueError("The file is not a valid ZIP file")
-
-    with zipfile.ZipFile(zip_path, "r") as zip_ref:
-        zip_ref.extractall(extract_to)
+        result = subprocess.run(
+            [str(executable), "-version"], capture_output=True, startupinfo=startupinfo, timeout=15,
+            text=True, errors="replace",
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.warning("FFmpeg check failed: {}", exc)
+        return None
+    match = re.match(r"ffmpeg version (\S+)", result.stdout)
+    if result.returncode or not match:
+        return None
+    logger.info("FFmpeg: {} ({})", match[1], executable)
+    return match[1]
 
 
-async def get_lanzou_download_link(url: str, password: str | None = None, headers: dict | None = None) -> str | None:
+@cache
+def ffmpeg_executable() -> str:
+    if current_platform != "Windows":
+        return "ffmpeg"
+    # Using an absolute path keeps detection, recording and post-processing on the same executable.
+    candidates = [windows_ffmpeg_dir]
+    candidates.extend(Path(p.strip('"')) for p in os.get_exec_path() if p)
+    for directory in dict.fromkeys(candidates):
+        executable = directory / "ffmpeg.exe"
+        if executable.is_absolute() and executable.is_file() and ffmpeg_version(executable):
+            return str(executable)
+    raise FileNotFoundError("FFmpeg not found in the application directory or PATH")
+
+
+async def latest_windows_release(client):
+    version, digest = FFMPEG_RELEASE, FFMPEG_SHA256
     try:
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            response = await client.get(url, headers=headers)
-            html_str = response.text
-            sign = re.search("var \\w+ = '([A-Za-z0-9_\\-+/]{80,})';", html_str).group(1)
+        response = await client.get("https://api.github.com/repos/GyanD/codexffmpeg/releases?per_page=30", timeout=8)
+        response.raise_for_status()
+        for release in response.json():
+            tag = release["tag_name"]
+            if release["prerelease"] or release["draft"] or not re.fullmatch(r"9\.\d+(?:\.\d+)?", tag):
+                continue
+            if tuple(map(int, tag.split("."))) <= tuple(map(int, version.split("."))):
+                continue
+            for asset in release["assets"]:
+                checksum = asset.get("digest") or ""
+                if (
+                    asset["name"] == f"ffmpeg-{tag}-essentials_build.zip"
+                    and re.fullmatch(r"sha256:[0-9a-f]{64}", checksum)
+                ):
+                    version, digest = tag, checksum[7:]
+    except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+        logger.warning("FFmpeg release check unavailable, using {} ({})", version, type(exc).__name__)
+    return version, digest
 
-            data = {
-                "action": "downprocess",
-                "p": password,
-                "sign": sign,
-                "kd": "1",
-            }
 
-            response = await client.post(
-                "https://wweb.lanzoum.com/ajaxm.php?file=219989236", headers=headers, data=data
-            )
-            json_data = response.json()
-            download_url = json_data["dom"] + "/file/" + json_data["url"]
-            response = await client.get(download_url, headers=headers, follow_redirects=True)
-            return str(response.url)
-    except Exception as e:
-        logger.error(f"Failed to obtain ffmpeg download address. {e}")
+def _install_windows_archive(archive, version):
+    executable = archive.parent / "ffmpeg.exe"
+    with zipfile.ZipFile(archive) as package:
+        member = package.getinfo(f"ffmpeg-{version}-essentials_build/bin/ffmpeg.exe")
+        with package.open(member) as src, executable.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+    installed = ffmpeg_version(executable)
+    if not installed or installed.split("-")[0] != version:
+        raise ValueError("Unexpected FFmpeg version")
+    executable.replace(windows_ffmpeg_dir / executable.name)
+    ffmpeg_executable.cache_clear()
 
 
 async def install_ffmpeg_windows(update_progress):
-    try:
-        logger.warning("ffmpeg is not installed.")
-        logger.debug("Installing the latest version of ffmpeg for Windows...")
-        await update_progress(0.1, "Get FFmpeg installation resources")
-        headers = {
-            "content-type": "application/x-www-form-urlencoded",
-            "accept-language": "zh-CN,zh;q=0.9",
-            "origin": "https://wweb.lanzoum.com",
-            "referer": "https://wweb.lanzoum.com/iHAc22ly3r3g",
-            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)"
-            " Chrome/121.0.0.0 Safari/537.36 Edg/121.0.0.0",
-            "x-requested-with": "XMLHttpRequest",
-        }
-        ffmpeg_url = await get_lanzou_download_link("https://wweb.lanzoum.com/iHAc22ly3r3g", "eots", headers)
-        if ffmpeg_url:
-            full_file_name = "ffmpeg_latest_build_20250124.zip"
-            version = "v20250124"
-            zip_file_path = Path(execute_dir) / full_file_name
-            if Path(zip_file_path).exists():
-                await update_progress(0.8, "FFmpeg installation file already exists")
-                logger.debug("ffmpeg installation file already exists, start install...")
+    destination = windows_ffmpeg_dir
+    destination.mkdir(parents=True, exist_ok=True)
+    await update_progress(0.01, "ffmpeg_check")
+    async with httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(20, connect=6)) as client:
+        version, expected = await latest_windows_release(client)
+        name = f"ffmpeg-{version}-essentials_build.zip"
+        release = f"{RELEASES}/{version}/{name}"
+        urls = (
+            f"https://gh-proxy.com/{release}",
+            f"https://ghproxy.net/{release}",
+            f"https://www.gyan.dev/ffmpeg/builds/packages/{name}",
+            release,
+        )
+        with tempfile.TemporaryDirectory(dir=destination) as work:
+            archive = Path(work) / "ffmpeg.zip"
+            for url in urls:
+                host = httpx.URL(url).host
+                try:
+                    await update_progress(0.02, f"FFmpeg {version} · {host}")
+                    checksum = hashlib.sha256()
+                    async with client.stream("GET", url) as response:
+                        response.raise_for_status()
+                        total = int(response.headers.get("Content-Length", 0))
+                        reported = 0
+                        with archive.open("wb") as target:
+                            async for chunk in response.aiter_bytes(256 * 1024):
+                                if not target.tell() and not chunk.startswith(b"PK\x03\x04"):
+                                    raise ValueError("Not a ZIP archive")
+                                target.write(chunk)
+                                checksum.update(chunk)
+                                size = target.tell()
+                                if size > 256 * 1024**2:
+                                    raise ValueError("Unexpected archive size")
+                                if size - reported >= 1024**2:
+                                    reported = size
+                                    fraction = min(size / total, 1) if total else 0
+                                    await update_progress(
+                                        0.02 + 0.88 * fraction, f"FFmpeg {version} · {size // 1024**2} MiB"
+                                    )
+                    if checksum.hexdigest() != expected:
+                        raise ValueError("FFmpeg SHA-256 mismatch")
+                    break
+                except (httpx.HTTPError, ValueError) as exc:
+                    logger.warning("FFmpeg download failed: {} ({})", host, type(exc).__name__)
             else:
-                await update_progress(0.2, "Start downloading FFmpeg installation package")
-                logger.debug(f"FFmpeg Download ({version}): {ffmpeg_url}")
-                async with (
-                    httpx.AsyncClient(follow_redirects=True) as client,
-                    client.stream("GET", ffmpeg_url, headers=headers) as resp,
-                ):
-                    total_size = int(resp.headers.get("Content-Length", 0))
-                    if resp.status_code != 200 and total_size != 0:
-                        logger.error("FFmpeg package resources cannot be accessed")
-                        raise Exception("The resource address cannot be accessed")
-
-                    downloaded = 0
-                    with open(zip_file_path, "wb") as f:
-                        async for chunk in resp.aiter_bytes():
-                            f.write(chunk)
-                            downloaded += len(chunk)
-
-                            progress = 0.2 + 0.6 * (downloaded / total_size)
-                            await update_progress(
-                                round(progress, 2), f"Downloading... {downloaded // 1024}KB/{total_size // 1024}KB"
-                            )
-
-            await update_progress(0.8, "Extracting and cleaning installation files")
-            await unzip_file(zip_file_path, execute_dir)
-            await update_progress(0.9, "Configuring FFmpeg environment variables")
-            os.environ["PATH"] = ffmpeg_path + os.pathsep + os.environ.get("PATH")
-            result = subprocess.run(["ffmpeg", "-version"], capture_output=True, startupinfo=startupinfo)
-            if result.returncode == 0:
-                logger.success("FFmpeg installation was successful")
-                return True
-            else:
-                logger.error("ffmpeg installation failed. Please manually install ffmpeg by yourself")
-                raise Exception("Please restart the program")
-        else:
-            logger.error("Please manually install ffmpeg by yourself")
-            raise Exception("Failed to obtain the FFmpeg download address")
-    except Exception as e:
-        raise RuntimeError(f"FFmpeg install failed, {e}") from None
+                raise RuntimeError("No verified FFmpeg archive available")
+            await update_progress(0.92, "ffmpeg_verify")
+            await asyncio.to_thread(_install_windows_archive, archive, version)
+    logger.success("FFmpeg {} installed", version)
+    return True
 
 
 async def install_ffmpeg_mac(update_progress):
@@ -235,34 +247,13 @@ async def install_ffmpeg(update_progress) -> bool:
     return False
 
 
-def update_env_path():
-    current_env_path = os.environ.get("PATH")
-    if current_platform != "Windows":
-        path_list = ["/usr/bin/", "/usr/local/bin", "/opt/homebrew/bin"]
-        current_env_path_list = current_env_path.split(os.pathsep)
-        env_path = [path for path in path_list if path not in set(current_env_path_list)]
-        ffmpeg_env_path = os.pathsep.join([ffmpeg_path] + env_path + current_env_path_list)
-    else:
-        ffmpeg_env_path = ffmpeg_path + os.pathsep + current_env_path
-
-    os.environ["PATH"] = ffmpeg_env_path
-
-
 async def check_ffmpeg_installed() -> bool:
-    try:
-        update_env_path()
-        result = subprocess.run(["ffmpeg", "-version"], capture_output=True, startupinfo=startupinfo, text=True)
-        version_info = result.stdout.strip()
-        if result.returncode == 0 and version_info:
-            logger.info(". ".join(version_info.splitlines()[:2]))
+    if current_platform == "Windows":
+        try:
+            await asyncio.to_thread(ffmpeg_executable)
             return True
-        else:
-            logger.debug(result.stderr.strip())
-    except FileNotFoundError as e:
-        logger.info(e)
-    except OSError as e:
-        logger.error(f"OSError occurred: {e}.")
-        logger.error("Please delete the ffmpeg and try to download and install again.")
-    except Exception as e:
-        logger.error(f"An unexpected error occurred: {e}")
-    return False
+        except FileNotFoundError:
+            return False
+    paths = [str(user_data_dir / "ffmpeg"), "/usr/bin/", "/usr/local/bin", "/opt/homebrew/bin", *os.get_exec_path()]
+    os.environ["PATH"] = os.pathsep.join(dict.fromkeys(paths))
+    return bool(await asyncio.to_thread(ffmpeg_version))

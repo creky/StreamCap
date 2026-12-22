@@ -31,9 +31,28 @@ class Broadcast:
     last: tuple = ()
 
 
+def ffmpeg_diagnostics(stderr: bytes) -> str:
+    lines = []
+    for line in stderr.decode(errors="replace").splitlines():
+        line = re.sub(r"(?i)\b(?:https?|rtmps?|socks5h?|tcp|tls)://\S+", "<url>", line)
+        line = re.sub(
+            r"(?i)(?:\b(?:[\w-]*cookie|[\w-]*authorization|[\w-]*token|[\w-]*secret|password|signature|"
+            r"api[_-]?key|auth[_-]?key|sign|proxy|headers?)\b[\"']?\s*[:=]|\?[^\s]*=).*",
+            "<redacted>", line,
+        )
+        line = re.sub(r"[A-Za-z0-9_+/=-]{48,}", "<redacted>", line).strip()
+        if line and line not in lines:
+            lines.append(line[:400])
+    if len(lines) > 12:
+        lines = [*lines[:6], "...", *lines[-6:]]
+    return "\n".join(lines)
+
+
 def failure_reason(error, fallback):
     # Only pass known categories and numeric codes to the UI. Raw errors can contain signed URLs.
     message = str(error).lower()
+    if getattr(error, "winerror", None) in (3, 15, 21, 53, 67):
+        return "directory", ""
     if isinstance(error, PermissionError) or "permission denied" in message:
         return "permission", ""
     if "no space left" in message or getattr(error, "errno", None) == 28:

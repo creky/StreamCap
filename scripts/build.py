@@ -129,12 +129,12 @@ def pyinstaller_command(args: argparse.Namespace, target_platform: str) -> list[
         command.extend(["--add-data", add_data_arg(str(ROOT / "assets"), "assets", target_platform)])
 
     ffmpeg_source = bundled_ffmpeg_source(target_platform)
-    if args.bundle_ffmpeg and ffmpeg_source.is_file():
+    if target_platform != "windows" and args.bundle_ffmpeg and ffmpeg_source.is_file():
         command.extend(["--add-data", add_data_arg(str(ffmpeg_source), "ffmpeg", target_platform)])
         ffmpeg_license = ffmpeg_source.parent / "LICENSE"
         if ffmpeg_license.is_file():
             command.extend(["--add-data", add_data_arg(str(ffmpeg_license), "ffmpeg", target_platform)])
-    elif args.bundle_ffmpeg:
+    elif target_platform != "windows" and args.bundle_ffmpeg:
         print(f"Bundled FFmpeg not found, skipping: {ffmpeg_source}")
 
     node_source = bundled_node_source(target_platform)

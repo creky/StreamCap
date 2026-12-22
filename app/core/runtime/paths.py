@@ -27,6 +27,7 @@ def _macos_bundle_contents_dir(executable_dir: Path) -> Path | None:
 
 
 _EXECUTABLE_DIR = _executable_dir()
+windows_ffmpeg_dir = _EXECUTABLE_DIR / "ffmpeg"
 _CONTENTS_DIR = _macos_bundle_contents_dir(_EXECUTABLE_DIR)
 
 if _CONTENTS_DIR is not None:
@@ -70,7 +71,8 @@ def prepare_user_data_dir() -> None:
             else:
                 shutil.copytree(source, target, dirs_exist_ok=True)
 
-    prepare_bundled_ffmpeg()
+    if sys.platform != "win32":
+        prepare_bundled_ffmpeg()
     prepare_bundled_node()
 
 
@@ -105,6 +107,9 @@ def prepare_bundled_node() -> None:
 
 
 def prepend_user_bin_dirs() -> None:
-    for directory in (user_data_dir / "ffmpeg", user_data_dir / "node"):
+    directories = [user_data_dir / "node"]
+    if sys.platform != "win32":
+        directories.append(user_data_dir / "ffmpeg")
+    for directory in directories:
         if directory.is_dir():
             os.environ["PATH"] = str(directory) + os.pathsep + os.environ.get("PATH", "")

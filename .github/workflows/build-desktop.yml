@@ -46,9 +46,6 @@ jobs:
           pip install -r requirements.txt
           pip install pyinstaller
 
-      - name: Prepare bundled FFmpeg
-        run: python scripts/download_ffmpeg.py --platform windows
-
       - name: Prepare bundled Node.js
         run: python scripts/download_nodejs.py --platform windows --windows-arch x64
 
