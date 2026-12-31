@@ -16,11 +16,16 @@ from ..platforms.kuaishou_cdp import KuaishouBrowser
 
 
 class KuaishouMonitor:
+    START_INTERVAL = 3
+    RECOVERY_PRIORITY = 2
+
     def __init__(self, manager, max_concurrent):
         self.manager = manager
         self.max_concurrent = max(1, max_concurrent)
         self.waiting = {}
         self.running = set()
+        self._next_start = 0.0
+        self._dispatch_timer = None
         self.pending = {}
         self.resolved_streams = {}
         self.invalid_profiles = {}
@@ -181,12 +186,25 @@ class KuaishouMonitor:
         self._dispatch()
 
     def _dispatch(self):
-        while self.waiting and len(self.running) < self.max_concurrent:
-            # Equal priorities keep insertion order. Stream recovery gets the next free slot.
-            ready = max(self.waiting, key=lambda event: max((rank for _, rank in self.waiting[event]), default=0))
-            del self.waiting[ready]
-            self.running.add(ready)
-            ready.set()
+        if self._dispatch_timer:
+            self._dispatch_timer.cancel()
+            self._dispatch_timer = None
+        limit = min(self.max_concurrent, 2)
+        if not self.waiting or len(self.running) >= limit:
+            return
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        ready = max(self.waiting, key=lambda event: max((rank for _, rank in self.waiting[event]), default=0))
+        recovery = any(rank == self.RECOVERY_PRIORITY for _, rank in self.waiting[ready])
+        if not recovery and now < self._next_start:
+            self._dispatch_timer = loop.call_at(self._next_start, self._dispatch)
+            return
+        del self.waiting[ready]
+        self.running.add(ready)
+        ready.set()
+        self._next_start = now + self.START_INTERVAL
+        if self.waiting and len(self.running) < limit:
+            self._dispatch_timer = loop.call_at(self._next_start, self._dispatch)
 
     async def _run_request(self, cards, request):
         ready = asyncio.Event()
@@ -261,7 +279,8 @@ class KuaishouMonitor:
         request = partial(self._load_room, recording, key, load, refresh)
         browser = self.browser
         try:
-            result = await self._shared_request((key, refresh, browser), recording, 2 if refresh else priority, request)
+            rank = self.RECOVERY_PRIORITY if refresh else priority
+            result = await self._shared_request((key, refresh, browser), recording, rank, request)
         except asyncio.CancelledError:
             if browser is self.browser or asyncio.current_task().cancelling():
                 raise

@@ -14,6 +14,7 @@ from ...utils.logger import logger
 from .errors import account_error_status
 
 MOBILE_HEADERS = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Mobile Safari/537.36"}
+RATE_LIMIT_PROMPT = r"请求过快|(?:请求|操作|访问)(?:过于|太)?频繁"
 
 
 class KuaishouPageError(ValueError):
@@ -44,6 +45,11 @@ class KuaishouLoginError(ValueError):
     pass
 
 
+class KuaishouRateLimitError(ValueError):
+    def __init__(self):
+        super().__init__("快手请求受限，请稍后重试")
+
+
 def log_message(message: str) -> str:
     text = " ".join(message.split())
     text = re.sub(
@@ -57,7 +63,7 @@ def log_message(message: str) -> str:
 def page_notice(text: str) -> str:
     # Free-form page text may contain account details. Only log known prompts.
     prompts = re.findall(
-        r"请求过快|(?:请求|操作|访问)(?:过于|太)?频繁|稍后重试|滑块验证|(?:请(?:先)?完成)?(?:安全|人机)验证|验证码|"
+        rf"{RATE_LIMIT_PROMPT}|稍后重试|滑块验证|(?:请(?:先)?完成)?(?:安全|人机)验证|验证码|"
         r"请先登录|请重新登录|登录后观看|访问受限|网络异常|系统繁忙|主播尚未开播",
         text,
     )
@@ -68,9 +74,15 @@ def requires_verification(message: str) -> bool:
     return bool(re.search(r"滑块验证|请(?:先)?完成(?:安全|人机)验证", message))
 
 
-def check_access_message(message: str):
+def check_login_message(message: str):
     if re.search(r"请先登录|请重新登录|登录(?:状态)?(?:已失效|失效|已过期|过期)", message):
         raise KuaishouLoginError("快手登录状态已失效")
+
+
+def check_access_message(message: str):
+    if re.search(RATE_LIMIT_PROMPT, message):
+        raise KuaishouRateLimitError
+    check_login_message(message)
 
 
 def check_error_page(body: str):
@@ -107,6 +119,8 @@ async def request_page(url: str, headers: dict, proxy: str | None, timeout: int,
         async with httpx.AsyncClient(proxy=handle_proxy_addr(proxy), timeout=timeout, follow_redirects=True) as client:
             async with asyncio.timeout(timeout):
                 response = await client.get(url, headers=headers)
+        if response.status_code == 429:
+            raise KuaishouRateLimitError
         if response.status_code == 401:
             raise KuaishouLoginError("快手要求重新登录")
         content_type = response.headers.get("content-type", "").partition(";")[0]
@@ -130,6 +144,9 @@ async def request_page(url: str, headers: dict, proxy: str | None, timeout: int,
             if notice := check_error_page(body):
                 detail += f" 页面提示={notice}"
         yield response, report
+    except KuaishouRateLimitError:
+        report("WARNING", "请求受限", "结束本轮检测")
+        raise
     except Exception as exc:
         cause = exc.__cause__ or exc
         reason = f"异常={type(cause).__name__}"
@@ -486,11 +503,13 @@ class KuaishouLiveStream(KwaiLiveStream):
             if requires_verification(message):
                 report("INFO", f"需要手动验证 {evidence}")
                 return {"room_status": "verification_required"}
+            if re.search(RATE_LIMIT_PROMPT, message):
+                raise KuaishouRateLimitError
             if author and (not author_match or owner_match is False):
                 report("DEBUG", f"主播或流归属不匹配，忽略推荐直播 {evidence}")
                 return {"room_status": "pending"}
             if message:
-                check_access_message(message)
+                check_login_message(message)
                 account_status = account_error_status(message)
                 if account_status:
                     report("WARNING", f"账号状态={account_status}")

@@ -13,6 +13,7 @@ from ..kuaishou import (
     KuaishouLiveStream,
     KuaishouLoginError,
     KuaishouPageError,
+    KuaishouRateLimitError,
     KuaishouTimeoutError,
     resolve_kuaishou_profile,
 )
@@ -228,6 +229,8 @@ class KuaishouHandler(PlatformHandler):
 
         try:
             json_data = await room_query(load) if room_query else await load(profile_url)
+        except KuaishouRateLimitError:
+            json_data = {"room_status": "rate_limited"}
         except KuaishouLoginError:
             json_data = {"room_status": "login_required"}
         except (httpx.TimeoutException, KuaishouTimeoutError):

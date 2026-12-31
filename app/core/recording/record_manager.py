@@ -16,7 +16,7 @@ from ...utils.logger import logger
 from ..config.config_manager import DEFAULT_DETECTION_CONCURRENCY, detection_concurrency
 from ..platforms.detection_slots import DetectionSlots
 from ..platforms.douyin import DouyinLiveStream
-from ..platforms.kuaishou import KuaishouLoginError, KuaishouPageError, KuaishouTimeoutError
+from ..platforms.kuaishou import KuaishouLoginError, KuaishouPageError, KuaishouRateLimitError, KuaishouTimeoutError
 from ..platforms.platform_handlers import get_platform_info
 from ..platforms.stream_cdp import StreamBrowser
 from ..runtime.process_manager import BackgroundService
@@ -768,6 +768,9 @@ class RecordingManager:
                     query_live_url, profile = await self.kuaishou_monitor.resolve_profile(
                         query_live_url, proxy, recording, priority=priority
                     )
+                except KuaishouRateLimitError:
+                    recording.status_info = RecordingStatus.KUAISHOU_RATE_LIMITED
+                    return
                 except KuaishouTimeoutError:
                     recording.status_info = RecordingStatus.KUAISHOU_TIMEOUT
                     return
@@ -861,6 +864,7 @@ class RecordingManager:
                 "login_required": RecordingStatus.KUAISHOU_LOGIN_REQUIRED,
                 "cdp_login": RecordingStatus.KUAISHOU_CDP_LOGIN,
                 "timeout": RecordingStatus.KUAISHOU_TIMEOUT,
+                "rate_limited": RecordingStatus.KUAISHOU_RATE_LIMITED,
                 "skipped": RecordingStatus.MONITORING,
             }.get(room_status)
             if wait_reason:

@@ -161,6 +161,7 @@ class RecordingLog:
             RecordingStatus.KUAISHOU_CDP_LOGIN,
             RecordingStatus.KUAISHOU_VERIFICATION_REQUIRED,
             RecordingStatus.KUAISHOU_TIMEOUT,
+            RecordingStatus.KUAISHOU_RATE_LIMITED,
             RecordingStatus.KUAISHOU_LIVE_WAIT,
             RecordingStatus.LIVE_STATUS_CHECK_ERROR,
         ):

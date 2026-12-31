@@ -472,6 +472,7 @@ class RecordingCardManager:
                         RecordingStatus.AWAITING_ROOM_STATUS, RecordingStatus.KUAISHOU_QUEUED,
                         RecordingStatus.KUAISHOU_CDP_LOGIN, RecordingStatus.KUAISHOU_LIVE_WAIT,
                         RecordingStatus.KUAISHOU_LOGIN_REQUIRED, RecordingStatus.KUAISHOU_TIMEOUT,
+                        RecordingStatus.KUAISHOU_RATE_LIMITED,
                         RecordingStatus.KUAISHOU_VERIFICATION_REQUIRED,
                         RecordingStatus.STRATEGY_PAUSED, RecordingStatus.STRATEGY_COMPLETE,
                         RecordingStatus.NOT_IN_SCHEDULED_CHECK, RecordingStatus.NOT_RECORDING_SPACE,

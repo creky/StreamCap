@@ -9,6 +9,7 @@ class RecordingCardState:
         RecordingStatus.RECORDING_ERROR, RecordingStatus.LIVE_STATUS_CHECK_ERROR,
         RecordingStatus.NOT_RECORDING_SPACE,
         RecordingStatus.KUAISHOU_LOGIN_REQUIRED, RecordingStatus.KUAISHOU_TIMEOUT,
+        RecordingStatus.KUAISHOU_RATE_LIMITED,
     ]
 
     @staticmethod
@@ -116,6 +117,10 @@ class RecordingCardState:
             elif recording.status_info == RecordingStatus.KUAISHOU_VERIFICATION_REQUIRED:
                 config["bgcolor"] = ft.Colors.ORANGE
                 config["text_color"] = ft.Colors.WHITE
+            config["width"] = None
+        elif state == CardStateType.ERROR and recording.status_info == RecordingStatus.KUAISHOU_RATE_LIMITED:
+            config["text"] = language_dict["request_limited_label"]
+            config["tooltip"] = language_dict[recording.status_info]
             config["width"] = None
         elif state == CardStateType.ERROR and recording.status_info in (
             RecordingStatus.KUAISHOU_LOGIN_REQUIRED, RecordingStatus.KUAISHOU_TIMEOUT

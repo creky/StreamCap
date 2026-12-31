@@ -12,9 +12,11 @@ from ...utils.logger import logger
 from .chrome_cdp import ChromeBrowser, ChromeTab
 from .errors import account_error_status
 from .kuaishou import (
+    RATE_LIMIT_PROMPT,
     KuaishouLoginError,
+    KuaishouRateLimitError,
     KuaishouStreams,
-    check_access_message,
+    check_login_message,
     log_message,
     matches_room_url,
     page_notice,
@@ -103,7 +105,7 @@ class _RoomTab(ChromeTab):
             return None
         if self.url == _HOME and state and state["notice"] and not (state["signedIn"] or state["login"]):
             try:
-                check_access_message(state["notice"])
+                check_login_message(state["notice"])
             except KuaishouLoginError:
                 state["needsLogin"] = True
         if not state or self.url == _HOME or "author" not in state:
@@ -220,6 +222,8 @@ class KuaishouBrowser:
                     if state["verification"] or requires_verification(state["error"] or state["notice"]):
                         logger.debug("[快手] 首页出现验证提示，按各直播间实际播放状态判断")
                         break
+                    if re.search(RATE_LIMIT_PROMPT, state["error"] or state["notice"]):
+                        raise KuaishouRateLimitError
                     if state["signedIn"]:
                         logger.info("[快手] Chrome 已复用登录状态")
                         break
@@ -227,6 +231,9 @@ class KuaishouBrowser:
                         logger.debug("[快手] Chrome 首页检测到登录提示，二维码={}", state["qr"])
                         self.request_login()
                         break
+        except KuaishouRateLimitError:
+            self._login_checked = False
+            raise
         except (OSError, RuntimeError, WebSocketException) as exc:
             logger.info("[快手] Chrome 登录状态未确认 {}，继续查播", type(exc).__name__)
 
@@ -341,6 +348,8 @@ class KuaishouBrowser:
                     self.on_verified(key, result)
                 else:
                     logger.info("[快手] 主播={} 复查未确认，保持暂停，状态={}", key, status)
+        except KuaishouRateLimitError:
+            logger.warning("[快手] Chrome 交互页面请求受限，停止本次复查")
         except (OSError, RuntimeError, WebSocketException) as exc:
             logger.info("[快手] Chrome 交互窗口已关闭或连接中断 {}", type(exc).__name__)
         finally:
@@ -416,6 +425,9 @@ class KuaishouBrowser:
                         report("live", "目标直播流请求匹配且视频持续播放", "INFO")
                         return live
                     challenge = info["verification"] or requires_verification(info["error"] or info["notice"])
+                    if not challenge and re.search(RATE_LIMIT_PROMPT, info["error"] or info["notice"]):
+                        report("rate_limited", "快手请求受限", "WARNING")
+                        raise KuaishouRateLimitError
                     if challenge or info["needsLogin"] or (info["requested"] and (info["error"] or info["login"])):
                         # A prompt can precede the first frames. Measure from its first snapshot, not navigation.
                         prompt_since = prompt_since or monotonic()
@@ -454,7 +466,7 @@ class KuaishouBrowser:
                         continue
                     if info["error"] or info["notice"]:
                         try:
-                            check_access_message(info["error"] or info["notice"])
+                            check_login_message(info["error"] or info["notice"])
                         except KuaishouLoginError:
                             if info["signedIn"]:
                                 self.recheck_login()
