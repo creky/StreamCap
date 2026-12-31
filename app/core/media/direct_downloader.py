@@ -50,9 +50,9 @@ class DirectStreamDownloader:
                 try:
                     await asyncio.wait_for(self.download_task, timeout=10.0)
                 except asyncio.TimeoutError:
-                    logger.warning(f"Download Timeout: {self.record_url}")
+                    logger.warning("Download timeout")
                 except Exception as e:
-                    logger.error(f"Download Error: {e}")
+                    logger.error("Download error: {}", type(e).__name__)
 
     async def _download_stream(self) -> None:
         try:
@@ -73,8 +73,7 @@ class DirectStreamDownloader:
                     # Log if redirect occurred
                     if response.history:
                         redirect_count = len(response.history)
-                        final_url = str(response.url)
-                        logger.info(f"Redirected {redirect_count} time(s) to: {final_url}")
+                        logger.info("Redirected {} time(s) to host {}", redirect_count, response.url.host)
 
                     async with aiofiles.open(self.save_path, "xb") as f:
                         self.created_output = True
@@ -96,10 +95,10 @@ class DirectStreamDownloader:
             logger.success(f"Download Completed: {self.save_path}")
 
         except asyncio.CancelledError:
-            logger.info(f"Download Task Canceled: {self.record_url}")
+            logger.info("Download task canceled")
         except httpx.ReadTimeout as exc:
             self.failure = exc
-            logger.warning(f"Download stalled or stream ended due to read timeout: {self.record_url}")
+            logger.warning("Download stalled or stream ended due to read timeout")
         except Exception as e:
             self.failure = e
-            logger.error(f"Download Error: {e}")
+            logger.error("Download error: {}", type(e).__name__)

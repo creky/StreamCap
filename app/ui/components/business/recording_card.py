@@ -1,5 +1,7 @@
 import asyncio
 import os.path
+import sys
+from zlib import crc32
 
 import flet as ft
 
@@ -16,6 +18,8 @@ from .video_player import VideoPlayer
 
 
 class RecordingCardManager:
+    PLATFORM_COLORS = ("#694393", "#635550", "#6A606D", "#755481", "#49454B", "#694F43", "#56515E", "#575757")
+
     def __init__(self, app):
         self.app = app
         self.cards_obj = {}
@@ -28,6 +32,7 @@ class RecordingCardManager:
 
     def load(self):
         language = self.app.language_manager.language
+        self._["logs_page"] = language["logs_page"]
         for key in ("recording_card", "recording_manager", "base", "recordings_page", "video_quality", "storage_page"):
             self._.update(language.get(key, {}))
 
@@ -40,7 +45,7 @@ class RecordingCardManager:
         rec_id = recording.rec_id
         if not self.cards_obj.get(rec_id):
             check_live_on_browser_refresh = self.app.settings.user_config.get("check_live_on_browser_refresh", True)
-            if self.app.recording_enabled and not subscribe_add_cards:
+            if self.app.recording_enabled and not subscribe_add_cards and not recording.account_check_blocked:
                 if newly_added or check_live_on_browser_refresh or recording.streamer_name == self._["live_room"]:
                     self.app.page.run_task(self.app.record_manager.check_if_live, recording)
 
@@ -102,6 +107,12 @@ class RecordingCardManager:
             on_click=lambda e, rec=recording: self.app.page.run_task(self.pause_today_on_click, e, rec),
         )
 
+        platform_label = ft.Container(
+            content=ft.Text(size=12, color=ft.Colors.WHITE, weight=ft.FontWeight.BOLD, no_wrap=True),
+            border_radius=5,
+            padding=ft.Padding.symmetric(horizontal=6, vertical=2),
+        )
+        self.sync_platform_label(platform_label, recording)
         display_title = RecordingCardState.get_display_title(recording, self._)
         display_title_label = ft.Text(
             display_title,
@@ -161,12 +172,15 @@ class RecordingCardManager:
             border_radius=5,
             padding=5,
             width=160,
+            expand=True,
+            expand_loose=True,
             height=26,
             tooltip=duplicate_text,
             visible=bool(recording.duplicate_names),
         )
         title_row = ft.Row(
-            [display_title_label, account_status_label, duplicate_label] + ([status_label] if status_label else []),
+            [platform_label, display_title_label, account_status_label, duplicate_label]
+            + ([status_label] if status_label else []),
             alignment=ft.MainAxisAlignment.START,
             spacing=6,
             tight=True,
@@ -212,6 +226,7 @@ class RecordingCardManager:
         return {
             "card": card,
             "title_row": title_row,
+            "platform_label": platform_label,
             "pause_today_button": pause_today_button,
             "display_title_label": display_title_label,
             "duration_label": duration_text_label,
@@ -237,8 +252,30 @@ class RecordingCardManager:
         """Get the border color of the card."""
         return RecordingCardState.get_border_color(recording)
 
-    def create_status_label(self, recording: Recording):
+    def _status_config(self, recording):
         config = RecordingCardState.get_status_label_config(recording, self._)
+        if config and sys.platform == "win32" and not self.app.page.web:
+            status = recording.status_info
+            if status == RecordingStatus.KUAISHOU_LIVE_WAIT:
+                status = recording.kuaishou_wait_reason
+            if status in (RecordingStatus.KUAISHOU_LOGIN_REQUIRED, RecordingStatus.KUAISHOU_CDP_LOGIN):
+                if self.app.services.settings_config.use_kuaishou_login:
+                    config["on_click"] = self.app.open_kuaishou_login
+                    config["tooltip"] = self._["kuaishou_open_login"]
+                else:
+                    config["tooltip"] = self._["kuaishou_guest_login_required"]
+            elif status == RecordingStatus.KUAISHOU_VERIFICATION_REQUIRED and recording.monitor_status:
+                async def open_verification(_):
+                    monitor = self.app.record_manager.kuaishou_monitor
+                    if monitor.waiting_for_verification(recording):
+                        monitor.browser.request_login(manual=True, verify_key=monitor.room_key(recording))
+
+                config["on_click"] = open_verification
+                config["tooltip"] = self._["kuaishou_open_verification"]
+        return config
+
+    def create_status_label(self, recording: Recording):
+        config = self._status_config(recording)
         if not config:
             return None
 
@@ -246,6 +283,7 @@ class RecordingCardManager:
             content=ft.Text(config["text"], color=config["text_color"], size=12, weight=ft.FontWeight.BOLD),
             bgcolor=config["bgcolor"],
             tooltip=config.get("tooltip"),
+            on_click=config.get("on_click"),
             border_radius=5,
             padding=5,
             width=config.get("width", 60),
@@ -266,8 +304,21 @@ class RecordingCardManager:
             logger.debug(f"{error_message}: {e}")
             return False
 
+    def sync_platform_label(self, label: ft.Container, recording: Recording):
+        name = (recording.platform or "").removesuffix("直播")
+        if recording.platform_key == "douyin" or name == "抖音":
+            name, color = "抖音", "#75429C"
+        elif recording.platform_key == "kuaishou" or name == "快手":
+            name, color = "快手", "#505050"
+        else:
+            name = name or recording.platform_key or ""
+            color = self.PLATFORM_COLORS[crc32(name.encode()) % len(self.PLATFORM_COLORS)]
+        label.visible = bool(name)
+        label.content.value = name
+        label.bgcolor = color
+
     def sync_status_label(self, recording_card: dict, recording: Recording):
-        status_config = RecordingCardState.get_status_label_config(recording, self._)
+        status_config = self._status_config(recording)
         card = recording_card.get("card")
         if not card or not card.content or not card.content.content:
             return
@@ -305,6 +356,7 @@ class RecordingCardManager:
         status_label.bgcolor = status_config["bgcolor"]
         status_label.width = status_config.get("width", 60)
         status_label.tooltip = status_config.get("tooltip")
+        status_label.on_click = status_config.get("on_click")
 
     async def update_card(self, recording):
         """Update the recording card, filter visibility and status counts."""
@@ -325,6 +377,7 @@ class RecordingCardManager:
                     recording_card["display_title_label"].color = RecordingCardState.get_title_color(recording)
                     recording_card["display_title_label"].weight = RecordingCardState.get_title_weight(recording)
 
+                self.sync_platform_label(recording_card["platform_label"], recording)
                 self.sync_status_label(recording_card, recording)
 
                 if recording_card.get("duration_label"):
@@ -377,6 +430,8 @@ class RecordingCardManager:
         if recording.monitor_status and not recording.paused_today:
             await self.app.record_manager.stop_monitor_recording(recording)
             self.app.page.run_task(self.app.snack_bar.show_snack_bar, self._["stop_monitor_tip"])
+        elif recording.account_check_blocked:
+            await self.app.snack_bar.show_snack_bar(self._[recording.account_status])
         else:
             await self.app.record_manager.start_monitor_recording(recording)
             self.app.page.run_task(self.app.snack_bar.show_snack_bar, self._["start_monitor_tip"], ft.Colors.GREEN)
@@ -398,6 +453,9 @@ class RecordingCardManager:
 
     async def on_toggle_recording(self, recording: Recording):
         """Toggle the recording state for a specific recording."""
+        if recording and recording.account_check_blocked and not recording.is_recording:
+            await self.app.snack_bar.show_snack_bar(self._[recording.account_status])
+            return
         if recording and recording.paused_today:
             await self.app.snack_bar.show_snack_bar(self._["pause_today_tip"])
             return
@@ -408,16 +466,19 @@ class RecordingCardManager:
             else:
                 if recording.monitor_status:
                     await self.app.record_manager.check_if_live(recording, restart_strategy=True)
-                    if recording.status_info in (
-                        RecordingStatus.AWAITING_ROOM_STATUS, RecordingStatus.KUAISHOU_COOLDOWN,
-                        RecordingStatus.KUAISHOU_QUEUED, RecordingStatus.KUAISHOU_CDP_LOGIN,
-                        RecordingStatus.KUAISHOU_PAGE_WAIT, RecordingStatus.KUAISHOU_LIVE_WAIT,
+                    if recording.account_check_blocked:
+                        await self.app.snack_bar.show_snack_bar(self._[recording.account_status])
+                    elif recording.status_info in (
+                        RecordingStatus.AWAITING_ROOM_STATUS, RecordingStatus.KUAISHOU_QUEUED,
+                        RecordingStatus.KUAISHOU_CDP_LOGIN, RecordingStatus.KUAISHOU_LIVE_WAIT,
                         RecordingStatus.KUAISHOU_LOGIN_REQUIRED, RecordingStatus.KUAISHOU_TIMEOUT,
+                        RecordingStatus.KUAISHOU_VERIFICATION_REQUIRED,
                         RecordingStatus.STRATEGY_PAUSED, RecordingStatus.STRATEGY_COMPLETE,
                         RecordingStatus.NOT_IN_SCHEDULED_CHECK, RecordingStatus.NOT_RECORDING_SPACE,
+                        RecordingStatus.RECORDING_ERROR,
                         RecordingStatus.LIVE_STATUS_CHECK_ERROR, RecordingStatus.LIVE_BROADCASTING,
                     ):
-                        message = self._[recording.status_info].format(time=recording.kuaishou_resume_time)
+                        message = RecordingCardState.status_message(recording, self._)
                         await self.app.snack_bar.show_snack_bar(message)
                     elif recording.is_recording:
                         await self.app.snack_bar.show_snack_bar(self._["pre_record_tip"], bgcolor=ft.Colors.PRIMARY)

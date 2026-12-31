@@ -1,5 +1,4 @@
 import asyncio
-import functools
 import hashlib
 import json
 import os
@@ -9,13 +8,10 @@ import shutil
 import string
 import subprocess
 import sys
-import traceback
 from datetime import datetime, time, timedelta
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 from urllib.parse import parse_qs, urlparse
-
-import execjs
 
 from .logger import logger
 
@@ -100,22 +96,6 @@ class Color:
     @staticmethod
     def print_colored(text, color):
         print(f"{color}{text}{Color.RESET}")
-
-
-def trace_error_decorator(func: callable) -> callable:
-    @functools.wraps(func)
-    async def wrapper(*args: list, **kwargs: dict) -> Any:
-        try:
-            return await func(*args, **kwargs)
-        except execjs.ProgramError:
-            logger.warning("Failed to execute JS code. Please check if the Node.js environment")
-        except Exception as e:
-            error_line = traceback.extract_tb(e.__traceback__)[-1].lineno
-            error_info = f"Type: {type(e).__name__}, {e} in function {func.__name__} at line: {error_line}"
-            logger.error(error_info)
-            return []
-
-    return wrapper
 
 
 def check_md5(file_path: str | Path) -> str:

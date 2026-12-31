@@ -42,6 +42,7 @@ class FFmpegCommandBuilder(abc.ABC):
         proxy: str | None = None,
         platform_key: str | None = None,
         video_bitrate: int | None = None,
+        is_hls: bool = False,
     ):
         """
         Initializes the FFmpegCommandBuilder.
@@ -65,22 +66,23 @@ class FFmpegCommandBuilder(abc.ABC):
         self.headers = headers or ""
         self.platform_key = platform_key
         self.video_bitrate = video_bitrate
+        self.is_hls = is_hls or ".m3u8" in record_url.lower()
 
     @abc.abstractmethod
     def build_command(self) -> list[str]:
         pass
 
-    def _get_basic_ffmpeg_command(self) -> list[str]:
+    def _get_basic_ffmpeg_command(self, *, input_flags: str = "+discardcorrupt+igndts") -> list[str]:
         """
         Constructs the basic part of the FFmpeg command.
 
         :return: List of strings representing the FFmpeg command components.
         """
         config = OVERSEAS_CONFIG if self.is_overseas else DEFAULT_CONFIG
-        hls_input_options = []
+        hls_input_options = ["-seg_max_retry", "2"] if self.is_hls else []
         if self.platform_key in RELAXED_HLS_EXTENSION_CHECK_PLATFORMS:
             # FFmpeg 8 rejects container/extension mismatches in strict mode.
-            hls_input_options = ["-extension_picky", "0"]
+            hls_input_options.extend(["-extension_picky", "0"])
 
         # fmt: off
         command = [
@@ -94,8 +96,7 @@ class FFmpegCommandBuilder(abc.ABC):
             "-protocol_whitelist", "rtmp,crypto,file,http,https,tcp,tls,udp,rtp,httpproxy",
             "-analyzeduration", config["analyzeduration"],
             "-probesize", config["probesize"],
-            "-fflags", "+discardcorrupt+igndts",
-            "-re",
+            "-fflags", input_flags,
             *hls_input_options,
             "-i", self.record_url,
             "-thread_queue_size", "1024",

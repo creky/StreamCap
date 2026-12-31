@@ -1,7 +1,6 @@
 import flet as ft
 
 from ....core.platforms.platform_handlers import get_platform_info
-from ....core.recording.kuaishou_monitor import KuaishouCooldownError
 from ....models.media.audio_format_model import AudioFormat
 from ....models.media.video_format_model import VideoFormat
 from ....models.media.video_quality_model import VideoQuality
@@ -442,12 +441,6 @@ class RecordingDialog:
                     proxy = self.app.proxy_manager.get_status_check_proxy()
                 try:
                     return await self.app.record_manager.kuaishou_monitor.resolve_profile(url, proxy)
-                except KuaishouCooldownError as exc:
-                    field = url_field if tabs.selected_index == 0 else batch_input
-                    field.error_text = str(exc)
-                    if dialog.open:
-                        field.update()
-                    return None
                 except ValueError as exc:
                     await self.app.snack_bar.show_snack_bar(str(exc), duration=4000)
                     return None

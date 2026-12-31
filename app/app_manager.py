@@ -101,6 +101,9 @@ class App:
     def recording_enabled(self, value: bool):
         self.services.recording_enabled = value
 
+    async def open_kuaishou_login(self, _):
+        self.record_manager.kuaishou_monitor.browser.request_login(manual=True)
+
     @property
     def tray_manager(self):
         return self.services.tray_manager

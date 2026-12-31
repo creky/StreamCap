@@ -14,9 +14,10 @@ from ...utils.logger import logger
 
 
 class ChromeTab:
-    def __init__(self, socket, url):
+    def __init__(self, socket, url, *, incognito=False):
         self.socket = socket
         self.url = url
+        self.incognito = incognito
         self.target = None
         self.session = None
         self.sequence = 0
@@ -54,12 +55,17 @@ class ChromeTab:
                 self.media[url] = "m3u8_url_list"
 
     async def attach(self, **options):
+        if self.incognito:
+            # Chrome's startup window and a CDP-created target can use different contexts.
+            context = await self.call("Target.createBrowserContext", disposeOnDetach=True)
+            options["browserContextId"] = context["browserContextId"]
         self.target = (await self.call("Target.createTarget", url="about:blank", **options))["targetId"]
         self.session = (await self.call("Target.attachToTarget", targetId=self.target, flatten=True))["sessionId"]
 
-    async def navigate(self):
+    async def navigate(self, *, use_cache=False):
         await self.call("Network.enable")
-        await self.call("Network.setCacheDisabled", cacheDisabled=True)
+        if not use_cache:
+            await self.call("Network.setCacheDisabled", cacheDisabled=True)
         await self.call("Page.navigate", url=self.url)
 
     async def close(self):
@@ -81,24 +87,32 @@ def _browser_endpoint(port_file):
 
 
 class ChromeBrowser:
-    def __init__(self, profile_name: str):
+    def __init__(self, profile_name: str, *, incognito=False):
         self.profile_name = profile_name
+        self.incognito = incognito
         self.idle = asyncio.Event()
         self.idle.set()
         self._browser_lock = asyncio.Lock()
         self._active_fetches = 0
         self._process = None
         self._endpoint = None
+        self._visible = False
         self._closing = False
 
-    async def _connect(self, visible):
+    async def _connect(self, visible, url):
         async with self._browser_lock:
             if self._closing:
                 return None
             if self._process and self._process.poll() is None:
                 if not self._endpoint:
                     return None
-                return await connect(self._endpoint, proxy=None, open_timeout=4, close_timeout=1)
+                if self._visible == visible:
+                    return await connect(self._endpoint, proxy=None, open_timeout=4, close_timeout=1)
+                if self._active_fetches > 1:
+                    raise RuntimeError("Chrome profile busy")
+                await self._stop_process()
+                if self._process.poll() is None:
+                    raise RuntimeError("Chrome mode switch failed")
             self._process = None
             local = Path(os.environ["LOCALAPPDATA"])
             profile = local / "StreamCap" / self.profile_name
@@ -106,8 +120,31 @@ class ChromeBrowser:
             previous = _browser_endpoint(port_file)
             # Launching Chrome again with a running profile opens another blank tab.
             if previous and previous != self._endpoint:
-                with suppress(OSError, WebSocketException):
-                    return await connect(previous, proxy=None, open_timeout=1, close_timeout=1)
+                try:
+                    socket = await connect(previous, proxy=None, open_timeout=1, close_timeout=1)
+                except (OSError, WebSocketException):
+                    pass
+                else:
+                    try:
+                        browser = ChromeTab(socket, "")
+                        version = await browser.call("Browser.getVersion")
+                        headless = "HeadlessChrome" in version["userAgent"]
+                        if visible != headless:
+                            return socket
+                        # Never close a visible browser or interrupt an attached tab to switch modes.
+                        if not headless:
+                            raise RuntimeError("Chrome profile busy")
+                        targets = (await browser.call("Target.getTargets"))["targetInfos"]
+                        if any(
+                            page["attached"] or (page["url"] != "about:blank" and not page["url"].startswith(url))
+                            for page in targets if page["type"] == "page"
+                        ):
+                            raise RuntimeError("Chrome profile busy")
+                        await socket.send(json.dumps({"id": 3, "method": "Browser.close"}))
+                        await asyncio.wait_for(socket.wait_closed(), timeout=5)
+                    except (Exception, asyncio.CancelledError):
+                        await socket.close()
+                        raise
             roots = ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")
             paths = (Path(os.environ[k]) / "Google/Chrome/Application/chrome.exe" for k in roots if k in os.environ)
             chrome = next((path for path in paths if path.is_file()), None)
@@ -132,7 +169,10 @@ class ChromeBrowser:
                 return None
             profile.mkdir(parents=True, exist_ok=True)
             self._endpoint = None
+            self._visible = visible
             flags = [] if visible else ["--headless=new", "--autoplay-policy=no-user-gesture-required"]
+            if self.incognito:
+                flags.append("--incognito")
             self._process = subprocess.Popen(
                 [
                     str(chrome),
@@ -162,19 +202,24 @@ class ChromeBrowser:
             raise TimeoutError("Chrome startup")
 
     @asynccontextmanager
-    async def page(self, tab_type, url, *, visible=False, proxy=None):
+    async def page(self, tab_type, url, *, visible=False, proxy=None, use_cache=False):
         tab = None
         self._active_fetches += 1
         self.idle.clear()
         try:
-            socket = await self._connect(visible)
+            socket = await self._connect(visible, url)
             if not socket:
                 yield None
                 return
-            tab = tab_type(socket, url)
+            tab = tab_type(socket, url, incognito=self.incognito)
             async with self._browser_lock:
                 await tab.open(keep_blank=self._process is not None and not visible, proxy=proxy)
-            await tab.navigate()
+            try:
+                await tab.navigate(use_cache=use_cache)
+            except TimeoutError:
+                # An interactive login tab can finish navigating after the CDP reply deadline.
+                if not visible:
+                    raise
             yield tab
         finally:
             try:

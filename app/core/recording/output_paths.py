@@ -1,11 +1,32 @@
 import os
 import re
+import tempfile
 from contextlib import contextmanager
 from itertools import count
 from pathlib import Path
 
 # FFmpeg's %03d is a minimum width: 999 is followed by 1000.
 SEGMENT_NUMBER = re.compile(r"_([0-9]{3}|[1-9][0-9]{3,})$")
+
+
+def usable_recording_name(name: str | None) -> bool:
+    # Emoji cleanup can leave a variation selector or a joiner without any visible name.
+    if not name or not any(c.isprintable() and c not in " _\ufe0e\ufe0f" for c in name):
+        return False
+    if re.search(r'[\x00-\x1f/\\]', name) or name.endswith((".", " ")):
+        return False
+    if os.name == "nt":
+        return not (os.path.isreserved(name) if hasattr(os.path, "isreserved") else Path(name).is_reserved())
+    return True
+
+
+def prepare_recording_directory(directory: str, *, create: bool) -> None:
+    if create:
+        os.makedirs(directory, exist_ok=True)
+    # An existing directory can still be on read-only media or deny file creation.
+    with tempfile.NamedTemporaryFile(dir=directory, prefix=".streamcap-write-", suffix=".tmp") as probe:
+        probe.write(b"\0")
+        probe.flush()
 
 
 @contextmanager

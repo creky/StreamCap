@@ -26,6 +26,10 @@ class SettingsConfig:
     def get_config_value(self, key: str, default: Any = None) -> Any:
         return self.user_config.get(key, self.default_config.get(key, default))
 
+    @property
+    def use_kuaishou_login(self) -> bool:
+        return self.user_config.get("use_kuaishou_login") is True
+
     def get_cookies_value(self, key: str, default: str = "") -> str:
         return self.cookies_config.get(key, default)
 

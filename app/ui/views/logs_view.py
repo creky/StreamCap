@@ -102,7 +102,7 @@ class LogsPage(PageBase):
         }.get(entry.event, ft.Colors.ON_SURFACE_VARIANT)
         details = []
         if entry.reason:
-            details.append(self._.get(entry.reason, self._["LIVE_STATUS_CHECK_ERROR"]).format(detail=entry.detail))
+            details.append(entry.description(self._))
         if entry.seconds is not None:
             minutes, seconds = divmod(entry.seconds, 60)
             hours, minutes = divmod(minutes, 60)

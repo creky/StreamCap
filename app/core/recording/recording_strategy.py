@@ -12,6 +12,7 @@ from ...models.recording.recording_status_model import RecordingStatus
 from ...scripts.ffmpeg_install import ffmpeg_executable
 from ...utils import utils
 from ...utils.logger import logger
+from .mp4_timeline import PartTiming, aligned_audio
 from .output_paths import recording_output_files, reserve_output_stem
 
 LIMITS = {"minutes_30": 1800, "minutes_60": 3600, "hourly": 600}
@@ -158,12 +159,15 @@ class RecordingStrategy:
                 self.state.setdefault("parts", []).append({"path": current["path"], "seconds": duration})
         await self._save()
 
-    async def finish(self, duration):
+    async def finish(self, duration, *, switching_source=False):
         rec = self.recording
         if self.limit - duration < 1 and duration > 0:
             duration = self.limit
         await self._commit(duration)
         rec.last_duration = timedelta(seconds=self.state.get("total", self.state["elapsed"]))
+        if switching_source:
+            self.limit -= duration
+            return duration
         if self.hourly and self.recorder.services.recording_enabled:
             await self._merge(final=self.recorder.recheck_after_edit)
             if parts := self.state.get("parts"):
@@ -199,7 +203,7 @@ class RecordingStrategy:
         preferred = paths[0].parent / preferred.name
         split = bool(size and total > size)
         # A carried segment must have the same time base as the next capture.
-        container = state["capture"] if split else fmt
+        container = state["capture"] if split and fmt != "mp4" else fmt
         pending = []
         saved = []
         try:
@@ -210,7 +214,7 @@ class RecordingStrategy:
             originals = [p.stat() for p in paths]
             preferred.parent.mkdir(parents=True, exist_ok=True)
             async with interval_workspace(preferred.parent) as work:
-                outputs = await merge_parts(
+                outputs, timings = await merge_parts(
                     self.recorder.services, paths, work, container, size if split else 0,
                     expected_progress=total if fmt != "mp4" else None,
                 )
@@ -233,7 +237,7 @@ class RecordingStrategy:
                             "-map", "0:v:0", "-map", "0:a:0?", *VERIFY_MEDIA, "-f", "null", "-",
                         ])
                         durations.append((audio_duration(info), media_duration(info), frame_count(progress)))
-                    await check_durations(self.recorder.services, paths, durations, total)
+                    check_merged_media(timings, durations)
                 if not all(source_unchanged(p, stat) for p, stat in zip(paths, originals, strict=True)):
                     raise OSError("Interval recording changed during merge")
                 for path in outputs:
@@ -244,7 +248,8 @@ class RecordingStrategy:
                 if tail:
                     dest = preferred.parent / f".streamcap-{uuid4().hex}.{container}"
                     await retry_file_operation(tail.rename, dest)
-                    pending.append({"path": str(dest), "seconds": total % size})
+                    pending.append({"path": str(dest), "seconds": durations[-1][1] if fmt == "mp4" else total % size})
+                    state["capture"] = container
         except (OSError, ValueError) as exc:
             # Keep the originals, but do not let this batch block future checks or join the next recording.
             logger.error("Interval merge failed: {}. Retaining original parts: {}", exc, paths)
@@ -278,22 +283,50 @@ class RecordingStrategy:
                 )
 
 
+async def video_timing(services, path):
+    _, packets, _ = await run_ffmpeg(services, [
+        "ffmpeg", "-v", "error", "-protocol_whitelist", "file", "-fflags", "+genpts", "-i", str(path),
+        "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-avoid_negative_ts", "disabled", "-f", "framecrc", "pipe:1",
+    ])
+    return PartTiming.from_packets(packets)
+
+
 async def merge_parts(services, paths, work, container, size=0, *, expected_progress=None, repair=False):
     lines = []
-    for path in paths:
+    timings = []
+    if container == "mp4":
+        timings = [await video_timing(services, path) for path in paths]
+    mixed_clocks = len({t.video_clock for t in timings}) > 1
+    for index, path in enumerate(paths):
+        if mixed_clocks and timings[index].video_clock != 90000:
+            # Old MP4s can have a different track timescale than TS and new MP4 recordings.
+            video = Path(work) / f"video-{index}.mp4"
+            await run_ffmpeg(services, [
+                "ffmpeg", "-v", "error", "-n", "-protocol_whitelist", "file", "-i", str(path),
+                "-map", "0:v:0", "-c:v", "copy", "-video_track_timescale", "90000", str(video),
+            ])
+            path = video
         escaped = path.as_posix().replace("'", "'\\''")
         lines.append(f"file 'file:{escaped}'")
+        if timings:
+            lines.append(f"duration {timings[index].seconds:.9f}")
     manifest = ("\n".join(lines) + "\n").encode()
     cmd = ["ffmpeg", "-n", "-v", "error"]
-    if not repair:
+    if not timings:
         cmd.append("-xerror")
     cmd.extend(["-protocol_whitelist", "pipe,file", "-f", "concat", "-safe", "0", "-i", "pipe:0"])
-    if repair:
-        cmd.extend([
-            "-map", "0:v:0", "-map", "0:a:0?", "-fps_mode", "passthrough",
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-threads:v", "2",
-            "-c:a", "aac", "-abort_on", "empty_output_stream",
-        ])
+    if timings:
+        cmd.extend(aligned_audio(paths, timings))
+        if repair:
+            cmd.extend(["-fps_mode", "passthrough", "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                        "-threads:v", "2"])
+        else:
+            cmd.extend(["-c:v", "copy", "-bsf:v", CORRECT_TIMESTAMPS])
+        cmd.extend(["-abort_on", "empty_output_stream"])
+        if size:
+            cmd.extend(["-segment_format_options", "video_track_timescale=90000"])
+        else:
+            cmd.extend(["-video_track_timescale", "90000"])
     else:
         cmd.extend(["-map", "0", "-c", "copy"])
     if size:
@@ -306,7 +339,7 @@ async def merge_parts(services, paths, work, container, size=0, *, expected_prog
     short = expected_progress is not None and duration < expected_progress - max(2, len(paths))
     if not outputs or short or any(not p.stat().st_size for p in outputs):
         raise OSError("Incomplete interval merge")
-    return outputs
+    return outputs, timings
 
 
 def source_unchanged(path, stat):
@@ -347,40 +380,18 @@ class MediaMismatchError(OSError):
     pass
 
 
-async def check_durations(services, paths, outputs, total, *, repair=False, tolerance=None, keys_match=False):
-    duration = sum(seconds for _, seconds, _ in outputs)
-    audio = [seconds for seconds, _, _ in outputs if seconds is not None]
-    if audio and len(audio) != len(outputs):
-        raise MediaMismatchError("Missing interval audio stream")
-    if tolerance is None:
-        tolerance = max(2, len(paths))
-    if not repair and abs(duration - total) <= tolerance and all(
-        a is None or abs(a - seconds) <= 2 for a, seconds, _ in outputs
-    ):
-        return
-
-    # Capture progress and container duration include timestamp gaps. Count actual packets and audio samples.
-    expected_audio = expected_frames = source_duration = 0
-    for path in paths:
-        _, progress, info = await run_ffmpeg(services, [
-            "ffmpeg", "-hide_banner", "-nostats", "-protocol_whitelist", "file", "-i", str(path),
-            "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "copy", *VERIFY_AUDIO, "-f", "null", "-",
-        ])
-        seconds = audio_duration(info)
-        if (seconds is None) != (not audio):
-            raise MediaMismatchError(f"Audio stream mismatch: {path}")
-        expected_audio += seconds or 0
-        expected_frames += frame_count(progress)
-        source_duration += media_duration(info)
+def check_merged_media(timings, outputs):
+    expected_frames = sum(t.frames for t in timings)
     frames = sum(count for _, _, count in outputs)
     if frames != expected_frames:
         raise MediaMismatchError(f"Interval frame count mismatch: {frames}, source {expected_frames}")
-    if abs(sum(audio) - expected_audio) > min(2, 0.1 * len(outputs)):
-        raise MediaMismatchError(f"Interval audio duration mismatch: {sum(audio):.2f}s, source {expected_audio:.2f}s")
-    if abs(duration - source_duration) > tolerance:
-        if not keys_match and (not audio or abs(duration - sum(audio)) > tolerance):
-            raise MediaMismatchError(f"Interval duration mismatch: {duration:.2f}s, source {source_duration:.2f}s")
-        logger.info("时间戳差异已核实：原片={}s，输出={}s，视频帧和音频采样时长一致", source_duration, duration)
+    if any(audio is None for audio, _, _ in outputs):
+        raise MediaMismatchError("Missing interval audio stream")
+    audio = sum(seconds for seconds, _, _ in outputs)
+    video = sum(t.seconds for t in timings)
+    if abs(audio - video) > 0.1 * len(outputs):
+        raise MediaMismatchError(f"Aligned audio mismatch: {audio:.2f}s, video {video:.2f}s")
+    logger.info("按视频轨合并完成：视频={:.3f}s，音频={:.3f}s，帧数={}", video, audio, frames)
 
 
 class FFmpegError(OSError):

@@ -1,6 +1,5 @@
 import asyncio
 from collections.abc import Awaitable, Callable
-from functools import partial
 
 import httpx
 import streamget
@@ -14,7 +13,6 @@ from ..kuaishou import (
     KuaishouLiveStream,
     KuaishouLoginError,
     KuaishouPageError,
-    KuaishouRoomRetryError,
     KuaishouTimeoutError,
     resolve_kuaishou_profile,
 )
@@ -154,9 +152,23 @@ class KuaishouHandler(PlatformHandler):
         if not self.live_stream:
             self.live_stream = KuaishouLiveStream(proxy_addr=self.proxy, cookies=self.cookies)
 
-        async def load(profile, desktop_query=None, refresh_profile=None):
+        async def load(profile, query_browser=None, refresh_profile=None):
             room_url, resolved, data = await resolve_kuaishou_profile(live_url, self.proxy)
             profile = resolved or profile
+            if data and data.get("is_live"):
+                return data
+
+            browser = await query_browser() if query_browser else None
+            if browser and (
+                browser.get("is_live") or browser.get("account_status")
+                or browser.get("room_status") in ("offline", "verification_required", "login_required", "cdp_login")
+            ):
+                return browser
+
+            result = browser or {"room_status": "pending"}
+            status = browser if result.get("room_status") == "waiting_stream" else None
+            conflicting = result.get("conflicting", False)
+            unconfirmed_stream = None
             if profile and data is None:
                 try:
                     data = await self.live_stream.fetch_profile_stream(profile, room_url)
@@ -165,51 +177,69 @@ class KuaishouHandler(PlatformHandler):
                         data = {"room_status": "profile_invalid"}
                 except (httpx.HTTPError, KuaishouLoginError, KuaishouPageError):
                     pass
-            if (data or {}).get("room_status") == "profile_invalid" or (refresh_profile and not profile):
-                data = await refresh_profile(self.proxy) if refresh_profile else None
-                if not data:
-                    profile = None
             if data and data.get("is_live"):
                 return data
-            public = None
-            if not profile:
+            if (data or {}).get("room_status") == "waiting_stream":
+                status = data
+
+            try:
+                web = await self.live_stream.fetch_web_stream_data(url=room_url, on_cookies=on_cookies)
+                if web.get("is_live") or web.get("account_status") or web.get("room_status") == "verification_required":
+                    return web
+                if web.get("room_status") == "offline" and not conflicting:
+                    return status or web
+                if web.get("room_status") == "waiting_stream":
+                    status = web
+                if web.get("conflicting"):
+                    conflicting = True
+                    if web.get("candidates"):
+                        unconfirmed_stream = {
+                            "type": 2, "live_url": room_url, "anchor_name": web["anchor_name"], **web["candidates"]
+                        }
+            except (httpx.TimeoutException, KuaishouTimeoutError):
+                result = {"room_status": "timeout"}
+            except KuaishouLoginError:
+                return {"room_status": "login_required"}
+            except (KuaishouPageError, httpx.HTTPError):
+                pass
+
+            # Only revisit the share link and public profile if the room is still unresolved.
+            if refresh_profile and (not profile or (data or {}).get("room_status") == "profile_invalid"):
+                updated = await refresh_profile(self.proxy)
+                if updated and updated.get("is_live"):
+                    return updated
+                if (updated or {}).get("room_status") == "waiting_stream":
+                    status = updated
+            if not status:
                 try:
-                    public = await self.live_stream.fetch_public_profile(room_url)
+                    status = await self.live_stream.fetch_public_profile(room_url)
                 except (httpx.HTTPError, KuaishouLoginError, KuaishouPageError):
                     pass
-                if public and public["room_status"] == "offline":
-                    return public
-            fetch_desktop = partial(
-                self.live_stream.fetch_web_stream_data,
-                url=room_url,
-                on_cookies=on_cookies,
-                profile_likely_offline=data is not None and data.get("room_status") == "likely_offline",
-            )
-            try:
-                result = await desktop_query(fetch_desktop) if desktop_query else await fetch_desktop()
-            except KuaishouTimeoutError:
-                raise
-            except KuaishouPageError:
-                if public:
-                    return public
-                raise
-            # A public profile confirms live status, but must not hide a specific playback failure.
-            if public and result.get("room_status") in ("pending", "offline"):
-                return public
-            return result
+                if conflicting and (not status or status["room_status"] == "offline"):
+                    return {"room_status": "pending"}
+                if not status or status["room_status"] == "offline":
+                    return status or result
+            if unconfirmed_stream and status.get("room_status") == "waiting_stream":
+                logger.info("[快手] 目标主播已由其他来源确认开播，使用匹配的直播间候选地址")
+                return {**unconfirmed_stream, "is_live": True}
+            if result.get("room_status") in ("pending", "waiting_stream"):
+                return status
+            return {**status, **result, "live_confirmed": True}
 
         try:
             json_data = await room_query(load) if room_query else await load(profile_url)
         except KuaishouLoginError:
             json_data = {"room_status": "login_required"}
-        except KuaishouRoomRetryError as exc:
-            json_data = {"room_status": "room_limited" if exc.frequent else "page_wait"}
         except (httpx.TimeoutException, KuaishouTimeoutError):
             json_data = {"room_status": "timeout"}
         except KuaishouPageError:
             json_data = {"room_status": "page_error"}
         except httpx.HTTPError:
             return []
+        key = live_url.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+        if not json_data.get("is_live"):
+            status = json_data.get("room_status") or json_data.get("account_status")
+            logger.debug("[快手] 主播={} 检测汇总={}", key, status)
         if json_data.get("account_status"):
             return StreamData(
                 platform=self.platform, is_live=False, extra={"account_status": json_data["account_status"]}
@@ -220,25 +250,25 @@ class KuaishouHandler(PlatformHandler):
                 anchor_name=json_data.get("anchor_name") or "",
                 live_url=json_data.get("live_url", live_url),
                 is_live=False,
-                extra={"room_status": json_data["room_status"], "retry_at": json_data.get("retry_at")},
+                extra={
+                    "room_status": json_data["room_status"],
+                    "live_confirmed": json_data.get("live_confirmed", False),
+                },
             )
         try:
             stream = await self.live_stream.fetch_stream_url(json_data, self.record_quality)
         except Exception as exc:
-            logger.error(
-                "[快手] 主播={} 阶段=选择播放地址 清晰度={} 异常={} 原因={} 直播数据={}",
-                live_url, self.record_quality, type(exc).__name__, exc, json_data,
-            )
-            return []
-        if not stream.record_url and stream.m3u8_url:
+            logger.error("[快手] 主播={} 清晰度={} 选择地址失败={}", key, self.record_quality, type(exc).__name__)
+            stream = None
+        if stream and not stream.record_url and stream.m3u8_url:
             stream.record_url = stream.m3u8_url
-        if stream.is_live and not stream.record_url:
+        if not stream or not stream.record_url:
+            logger.debug("[快手] 主播={} 检测汇总=waiting_stream，未选出播放地址", key)
             return StreamData(
-                platform="快手直播", anchor_name=stream.anchor_name, live_url=live_url,
+                platform="快手直播", anchor_name=json_data.get("anchor_name") or "", live_url=live_url,
                 is_live=False, extra={"room_status": "waiting_stream"},
             )
-        if stream.is_live:
-            logger.debug("[快手] 主播={} 清晰度={} 录制地址={}", live_url, self.record_quality, stream.record_url)
+        logger.debug("[快手] 主播={} 检测汇总=live，已选出播放地址，清晰度={}", key, self.record_quality)
         return stream
 
 

@@ -13,13 +13,15 @@ from ...models.recording.recording_status_model import RecordingStatus
 from ...scripts.ffmpeg_install import check_ffmpeg_installed
 from ...utils import utils
 from ...utils.logger import logger
+from ..config.config_manager import DEFAULT_DETECTION_CONCURRENCY, detection_concurrency
+from ..platforms.detection_slots import DetectionSlots
 from ..platforms.douyin import DouyinLiveStream
-from ..platforms.kuaishou import KuaishouLoginError, KuaishouRateLimitError, KuaishouTimeoutError
+from ..platforms.kuaishou import KuaishouLoginError, KuaishouPageError, KuaishouTimeoutError
 from ..platforms.platform_handlers import get_platform_info
 from ..platforms.stream_cdp import StreamBrowser
 from ..runtime.process_manager import BackgroundService
 from .interval_recovery import recover_recordings, retry_recordings
-from .kuaishou_monitor import KuaishouCooldownError, KuaishouMonitor
+from .kuaishou_monitor import KuaishouMonitor
 from .platform_directories import platform_directories, rotate_platform_directories
 from .recording_log import RecordingLog, failure_reason
 from .stream_manager import LiveStreamRecorder
@@ -45,10 +47,13 @@ class RecordingManager:
         self.load()
         self.initialize_dynamic_state()
         self.refresh_recording_duplicates()
-        max_concurrent = int(self.settings.user_config.get("platform_max_concurrent_requests", 3))
-        self.platform_semaphores = defaultdict(lambda: asyncio.Semaphore(max_concurrent))
-        self.kuaishou_monitor = KuaishouMonitor(self, max_concurrent)
-        self.stream_browser = StreamBrowser(max_concurrent)
+        self.max_concurrent = (
+            detection_concurrency(self.settings.get_config_value("platform_max_concurrent_requests"))
+            or DEFAULT_DETECTION_CONCURRENCY
+        )
+        self.platform_slots = defaultdict(lambda: DetectionSlots(self.max_concurrent))
+        self.kuaishou_monitor = KuaishouMonitor(self, self.max_concurrent)
+        self.stream_browser = StreamBrowser(self.max_concurrent)
         self.identity_semaphore = asyncio.Semaphore(1)
         self.identity_requests = {}
         self.identity_retry_after = {}
@@ -83,9 +88,16 @@ class RecordingManager:
             GlobalRecordingState.recordings = [Recording.from_dict(rec) for rec in recordings_data]
         logger.info(f"Live Recordings: Loaded {len(self.recordings)} items")
 
-    @property
-    def rate_limit_enabled(self):
-        return self.settings.get_config_value("enable_rate_limit", True)
+    async def set_detection_concurrency(self, limit: int):
+        loop = self.services.backend_loop
+        if loop is not None and loop is not asyncio.get_running_loop():
+            return await asyncio.wrap_future(self.services.run_coro(self.set_detection_concurrency(limit)))
+        if self.max_concurrent == limit:
+            return
+        self.max_concurrent = limit
+        self.kuaishou_monitor.set_max_concurrent(limit)
+        for slots in (*self.platform_slots.values(), self.stream_browser.slots):
+            await slots.resize(limit)
 
     def initialize_dynamic_state(self):
         """Initialize dynamic state for all recordings."""
@@ -166,6 +178,7 @@ class RecordingManager:
                     recording.update(changes)
                 for rec in removals:
                     self.cancel_strategy_check(rec)
+                    self.kuaishou_monitor.cancel_next_check(rec)
                     rec.monitor_status = False
                     self.stop_recording(rec, reason="removed")
                 self.recordings[:] = updated
@@ -273,7 +286,7 @@ class RecordingManager:
         pending = {
             rec.url: (get_platform_info(rec.url)[1], rec.streamer_name)
             for rec in existing
-            if not known_ids.get(rec.url, {}).get("platform_user_id")
+            if not rec.account_check_blocked and not known_ids.get(rec.url, {}).get("platform_user_id")
             and get_platform_info(rec.url)[1] in {"douyin", "kuaishou"}
         }
         resolved = await asyncio.gather(
@@ -329,7 +342,8 @@ class RecordingManager:
                     return "recording_link_locked"
                 platform, key = get_platform_info(changes.get("live_url") or changes["url"])
                 changes.update(
-                    platform=platform, platform_key=key, account_status=None, platform_user_id=None, douyin_sec_uid=None
+                    platform=platform, platform_key=key, account_status=None, account_banned_date=None,
+                    platform_user_id=None, douyin_sec_uid=None,
                 )
                 if not recording.custom_dir:
                     changes.setdefault("recording_dir", None)
@@ -351,6 +365,7 @@ class RecordingManager:
 
             if "url" in changes:
                 self.log.reset(recording)
+                recording.detection_time = None
                 recording.is_live = False
                 recording.manually_stopped = False
                 recording.live_title = recording.preview_url = None
@@ -378,7 +393,7 @@ class RecordingManager:
                     check.cancel()
                     recording.is_checking = False
                 self.cancel_strategy_check(recording)
-                if recording.paused_today:
+                if recording.paused_today or recording.banned_today:
                     recording.status_info = RecordingStatus.NOT_RECORDING_TODAY
                 elif not recording.monitor_status:
                     recording.status_info = RecordingStatus.STOPPED_MONITORING
@@ -410,6 +425,7 @@ class RecordingManager:
             return await asyncio.wrap_future(self.services.run_coro(self.pause_recording_today(recording)))
         recording.skip_recording_date = datetime.now().date().isoformat()
         self.cancel_strategy_check(recording)
+        self.kuaishou_monitor.cancel_next_check(recording)
         self.stop_recording(recording, reason="today")
         recording.status_info = RecordingStatus.NOT_RECORDING_TODAY
         self.services.broadcast_card_update(recording)
@@ -423,13 +439,9 @@ class RecordingManager:
         backend_loop = self.services.backend_loop
         if backend_loop is not None and backend_loop is not asyncio.get_running_loop():
             return await asyncio.wrap_future(self.services.run_coro(self.start_monitor_recording(recording, auto_save)))
+        if recording.account_check_blocked:
+            return
         if not recording.monitor_status or recording.skip_recording_date:
-            if (
-                not recording.monitor_status
-                and self.rate_limit_enabled
-                and get_platform_info(recording.live_url or recording.url)[1] == "kuaishou"
-            ):
-                self.kuaishou_monitor.reset_limits(recording)
             recording.skip_recording_date = None
             recording.detection_time = None
             recording.is_checking = True
@@ -461,6 +473,7 @@ class RecordingManager:
         recording.skip_recording_date = None
         if recording.monitor_status:
             self.cancel_strategy_check(recording)
+            self.kuaishou_monitor.cancel_next_check(recording)
             self.stop_recording(recording, reason="monitor")
             await self._update_recording(
                 recording=recording,
@@ -545,7 +558,10 @@ class RecordingManager:
 
         def resume():
             self.strategy_checks.pop(recording.rec_id, None)
-            if recording.monitor_status and not recording.paused_today and self.services.recording_enabled:
+            if (
+                recording.monitor_status and not recording.paused_today and not recording.account_check_blocked
+                and self.services.recording_enabled
+            ):
                 self.services.run_coro(self.check_if_live(recording))
 
         delay = max(0, due - time.time())
@@ -554,10 +570,11 @@ class RecordingManager:
     async def check_all_live_status(self):
         """Check the live status of all recordings and update their display titles."""
         for recording in self.recordings:
-            if recording.paused_today:
+            if recording.paused_today or recording.account_check_blocked:
                 continue
-            if recording.skip_recording_date:
+            if recording.skip_recording_date or recording.account_banned_date:
                 recording.skip_recording_date = None
+                recording.account_banned_date = None
                 recording.detection_time = None
                 recording.status_info = (
                     RecordingStatus.MONITORING if recording.monitor_status else RecordingStatus.STOPPED_MONITORING
@@ -565,6 +582,11 @@ class RecordingManager:
                 await self.persist_recordings()
                 self.services.broadcast_card_update(recording)
             if recording.monitor_status and not recording.is_recording:
+                if (
+                    recording.rec_id in self.kuaishou_monitor.next_checks
+                    or self.kuaishou_monitor.waiting_for_verification(recording)
+                ):
+                    continue
                 is_exceeded = utils.is_time_interval_exceeded(recording.detection_time, recording.loop_time_seconds)
                 if not recording.detection_time or is_exceeded:
                     self.services.run_coro(self.check_if_live(recording))
@@ -614,6 +636,50 @@ class RecordingManager:
             utils.is_current_time_within_range(slot) for slot in recording.scheduled_time_range or []
         )
 
+    async def apply_account_status(self, recording: Recording, stream_info) -> bool:
+        """Return whether an account restriction prevents using this lookup."""
+        if recording.account_check_blocked:
+            return True
+        if not stream_info:
+            return False
+        extra = stream_info.extra or {}
+        status = extra.get("account_status")
+        name = (stream_info.anchor_name or "").strip()
+        if not status and name in ("账号已注销", "账号已经注销", "用户已注销"):
+            status = "user_deleted"
+        if not status:
+            room = extra.get("room_status")
+            confirmed = name and (
+                (not room and stream_info.is_live is True and stream_info.record_url)
+                or (room in (None, "offline") and stream_info.is_live is False)
+            )
+            if recording.account_status and confirmed:
+                recording.account_status = None
+                recording.account_banned_date = None
+                await self.persist_recordings()
+            return False
+
+        self.log.add(recording, "check_error", status)
+        if status in ("user_deleted", "user_banned"):
+            recording.account_status = status
+            self.cancel_strategy_check(recording)
+            if status == "user_deleted":
+                recording.monitor_status = False
+                recording.account_banned_date = None
+            else:
+                recording.account_banned_date = datetime.now().date().isoformat()
+        elif recording.account_status != "user_banned":
+            recording.account_status = status
+        if not recording.has_pending_recording:
+            recording.is_live = False
+        recording.status_info = (
+            RecordingStatus.MONITORING if recording.monitor_status else RecordingStatus.STOPPED_MONITORING
+        )
+        if recording.banned_today:
+            recording.status_info = RecordingStatus.NOT_RECORDING_TODAY
+        await self.persist_recordings()
+        return True
+
     async def check_if_live(self, recording: Recording, *, restart_strategy: bool = False):
         """Check if the live stream is available, fetch stream data and update is_live status."""
 
@@ -622,6 +688,8 @@ class RecordingManager:
             return await asyncio.wrap_future(
                 self.services.run_coro(self.check_if_live(recording, restart_strategy=restart_strategy))
             )
+        if recording.account_check_blocked:
+            return
         if self._deferred_checks is not None:
             self._deferred_checks.add(recording.rec_id)
             return
@@ -633,6 +701,8 @@ class RecordingManager:
             return
         check = asyncio.current_task()
         self.active_checks[recording.rec_id] = check
+        self.kuaishou_monitor.cancel_next_check(recording)
+        platform_key = None
         failure = None
         try:
             if recording.paused_today:
@@ -645,11 +715,11 @@ class RecordingManager:
                     if self.active_checks.get(recording.rec_id) is not check or recording.paused_today:
                         return
             if recording.is_recording or recording.stopping_in_progress:
-                logger.debug(f"Skip check_if_live because recording is busy: {recording.url}")
+                logger.debug("Skip check_if_live because recording is busy: {}", recording.rec_id)
                 return
 
             if recording.rec_id in self.active_recorders:
-                logger.debug(f"Skip check_if_live because recorder is active: {recording.url}")
+                logger.debug("Skip check_if_live because recorder is active: {}", recording.rec_id)
                 return
             if not recording.monitor_status:
                 recording.display_title = f"[{self._['monitor_stopped']}] {recording.title}"
@@ -658,10 +728,11 @@ class RecordingManager:
                 self.services.broadcast_card_update(recording)
                 return
 
+            was_waiting_stream = recording.status_info == RecordingStatus.KUAISHOU_LIVE_WAIT
             recording.detection_time = datetime.now().time()
             recording.is_checking = True
 
-            priority = restart_strategy or not recording.showed_checking_status
+            priority = restart_strategy or was_waiting_stream or not recording.showed_checking_status
             if priority:
                 recording.status_info = RecordingStatus.STATUS_CHECKING
                 recording.showed_checking_status = True
@@ -677,17 +748,16 @@ class RecordingManager:
                     recording.status_info = RecordingStatus.NOT_IN_SCHEDULED_CHECK
                     recording.is_live = False
                     recording.is_checking = False
-                    logger.info(f"Skip Detection: {recording.url} outside {recording.scheduled_time_range}")
+                    logger.info("Skip Detection: {} outside {}", recording.rec_id, recording.scheduled_time_range)
                     self.services.broadcast_card_update(recording)
                     return
 
             recording.status_info = RecordingStatus.STATUS_CHECKING
+            recording.last_failure = None
             recording_url = recording.url
             query_live_url = recording.live_url or recording_url
             platform, platform_key = get_platform_info(query_live_url)
-            if platform_key == "kuaishou" and self.kuaishou_monitor.is_limited(recording):
-                recording.status_info = RecordingStatus.KUAISHOU_COOLDOWN
-                return
+            recording.kuaishou_wait_reason = None
 
             needs_profile = query_live_url.startswith(("https://v.kuaishou.com/", "https://live.kuaishou.com/profile/"))
             if needs_profile:
@@ -704,14 +774,8 @@ class RecordingManager:
                 except KuaishouLoginError:
                     recording.status_info = RecordingStatus.KUAISHOU_LOGIN_REQUIRED
                     return
-                except KuaishouRateLimitError:
+                except KuaishouPageError:
                     recording.status_info = RecordingStatus.AWAITING_ROOM_STATUS
-                    return
-                except KuaishouCooldownError:
-                    recording.status_info = (
-                        RecordingStatus.KUAISHOU_COOLDOWN if self.rate_limit_enabled
-                        else RecordingStatus.AWAITING_ROOM_STATUS
-                    )
                     return
                 if recording not in self.recordings or recording.url != recording_url:
                     return
@@ -756,7 +820,7 @@ class RecordingManager:
             }
 
             recorder = LiveStreamRecorder(self.services, recording, recording_info)
-            if platform_key == "kuaishou":
+            if platform_key in ("kuaishou", "douyin"):
                 stream_info = await recorder.fetch_stream(priority=priority)
                 if recording not in self.recordings or recording.url != recording_url or recording.paused_today:
                     return
@@ -764,9 +828,13 @@ class RecordingManager:
                     recording.status_info = RecordingStatus.STOPPED_MONITORING
                     return
             else:
-                async with self.platform_semaphores[platform_key]:
+                async with self.platform_slots[platform_key]:
                     stream_info = await recorder.fetch_stream()
-                    logger.info("[{}] 直播检测结果 is_live={}", platform, getattr(stream_info, "is_live", None))
+            if platform_key != "kuaishou":
+                logger.info(
+                    "[{}] 主播={} 直播检测结果 is_live={}", platform, recording.streamer_name,
+                    getattr(stream_info, "is_live", None),
+                )
             if platform_key == "douyin" and stream_info and recording.url == recording_url:
                 if recording.fill_missing_identity(stream_info.extra or {}):
                     await self.persist_recordings()
@@ -774,43 +842,33 @@ class RecordingManager:
                     self.services.run_coro(self.resolve_recording_identities([recording.to_dict()]))
             if recording.url != recording_url or self.active_checks.get(recording.rec_id) is not check:
                 return
+            if await self.apply_account_status(recording, stream_info):
+                return
             if stream_info and getattr(stream_info, "live_url", None) and recording.live_url != stream_info.live_url:
                 recording.live_url = stream_info.live_url
                 self.services.run_coro(self.persist_recordings())
-            room_status = (stream_info.extra or {}).get("room_status") if stream_info else None
-            if room_status in ("cooldown", "room_limited") and not self.rate_limit_enabled:
-                recording.status_info = RecordingStatus.AWAITING_ROOM_STATUS
+            extra = (stream_info.extra or {}) if stream_info and platform_key == "kuaishou" else {}
+            room_status = extra.get("room_status")
+            live_confirmed = extra.get("live_confirmed")
+            if room_status == "verification_required":
+                recording.status_info = RecordingStatus.KUAISHOU_VERIFICATION_REQUIRED
                 return
-            if platform_key != "kuaishou":
-                room_status = None
             if room_status == "page_error":
                 failure = ("check_error", "kuaishou_page_error", "")
                 recording.status_info = RecordingStatus.LIVE_STATUS_CHECK_ERROR
                 return
-            if room_status == "cooldown":
-                recording.status_info = RecordingStatus.KUAISHOU_COOLDOWN
-                return
-            if room_status in ("page_wait", "room_limited"):
-                deadline = stream_info.extra.get("retry_at")
-                if deadline:
-                    delay = max(0, deadline - asyncio.get_running_loop().time())
-                    next_check = datetime.now() + timedelta(seconds=delay)
-                else:
-                    next_check = recording.next_detection_at(self.loop_time_seconds)
-                recording.kuaishou_resume_time = next_check.strftime("%H:%M:%S")
-                recording.status_info = (
-                    RecordingStatus.KUAISHOU_COOLDOWN if room_status == "room_limited"
-                    else RecordingStatus.KUAISHOU_PAGE_WAIT
-                )
-                return
-            if room_status in ("login_required", "cdp_login", "timeout", "skipped"):
-                recording.status_info = {
-                    "login_required": RecordingStatus.KUAISHOU_LOGIN_REQUIRED,
-                    "cdp_login": RecordingStatus.KUAISHOU_CDP_LOGIN,
-                    "timeout": RecordingStatus.KUAISHOU_TIMEOUT,
-                    "skipped": RecordingStatus.MONITORING,
-                }[room_status]
-                return
+            wait_reason = {
+                "login_required": RecordingStatus.KUAISHOU_LOGIN_REQUIRED,
+                "cdp_login": RecordingStatus.KUAISHOU_CDP_LOGIN,
+                "timeout": RecordingStatus.KUAISHOU_TIMEOUT,
+                "skipped": RecordingStatus.MONITORING,
+            }.get(room_status)
+            if wait_reason:
+                if not live_confirmed:
+                    recording.status_info = wait_reason
+                    return
+                recording.kuaishou_wait_reason = wait_reason
+                room_status = "waiting_stream"
             if room_status == "pending":
                 recording.status_info = (
                     RecordingStatus.AWAITING_ROOM_STATUS
@@ -818,32 +876,15 @@ class RecordingManager:
                     else RecordingStatus.STOPPED_MONITORING
                 )
                 return
+            if recorder.check_failures and (not stream_info or stream_info.is_live is None):
+                failure = ("check_error", *recorder.check_failures[0], tuple(recorder.check_failures[1:]))
             if not stream_info or (not stream_info.anchor_name and room_status not in ("offline", "waiting_stream")):
-                account_status = (stream_info.extra or {}).get("account_status") if stream_info else None
-                if account_status:
-                    recording.account_status = account_status
-                    self.log.add(recording, "check_error", account_status)
-                    if not recording.has_pending_recording:
-                        recording.is_live = False
-                    recording.is_checking = False
-                    recording.status_info = (
-                        RecordingStatus.MONITORING if recording.monitor_status else RecordingStatus.STOPPED_MONITORING
-                    )
-                    self.services.run_coro(self.persist_recordings())
-                    self.services.broadcast_card_update(recording)
-                    self.services.broadcast_pubsub("update", recording)
-                    return
-                if platform_key != "kuaishou":
-                    logger.error(f"Fetch stream data failed: {recording.url}")
-                recording.is_checking = False
+                logger.error(
+                    "未取得有效直播信息：主播={}，平台={}，原因={}",
+                    recording.streamer_name, platform_key, recorder.check_failures,
+                )
                 recording.status_info = RecordingStatus.LIVE_STATUS_CHECK_ERROR
-                if recording.monitor_status:
-                    self.services.broadcast_card_update(recording)
-                    self.services.broadcast_pubsub("update", recording)
                 return
-            if recording.account_status:
-                recording.account_status = None
-                self.services.run_coro(self.persist_recordings())
             if stream_info.anchor_name and self.settings.user_config.get("remove_emojis"):
                 stream_info.anchor_name = utils.clean_name(stream_info.anchor_name, self._["live_room"])
 
@@ -968,7 +1009,10 @@ class RecordingManager:
         except Exception as exc:
             failure = failure or ("check_error", *failure_reason(exc, "check_failed"))
             if not recording.is_recording:
-                recording.status_info = RecordingStatus.LIVE_STATUS_CHECK_ERROR
+                recording.status_info = (
+                    RecordingStatus.RECORDING_ERROR
+                    if failure[0] == "error" else RecordingStatus.LIVE_STATUS_CHECK_ERROR
+                )
             logger.error(
                 "Live status check failed: username={!r}, error={}, detail={}",
                 recording.streamer_name,
@@ -985,6 +1029,10 @@ class RecordingManager:
                     recording.status_info = RecordingStatus.STOPPED_MONITORING
                 elif recording.status_info == RecordingStatus.STATUS_CHECKING:
                     recording.status_info = RecordingStatus.LIVE_STATUS_CHECK_ERROR
+                if platform_key == "kuaishou":
+                    self.kuaishou_monitor.schedule_next_check(recording)
+                elif platform_key == "douyin" and recording.status_info == RecordingStatus.LIVE_STATUS_CHECK_ERROR:
+                    recording.detection_time = datetime.now().time()
                 self.log.checked(recording, failure)
                 self.services.broadcast_card_update(recording)
                 self.services.broadcast_pubsub("update", recording)

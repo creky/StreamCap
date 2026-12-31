@@ -8,6 +8,7 @@ from websockets.exceptions import WebSocketException
 
 from ...utils.logger import logger
 from .chrome_cdp import ChromeBrowser, ChromeTab
+from .detection_slots import DetectionSlots
 from .platform_handlers import get_platform_info
 
 _PLAYER = """(() => {
@@ -71,22 +72,22 @@ class _StreamTab(ChromeTab):
 class StreamBrowser:
     def __init__(self, max_concurrent):
         self._chrome = ChromeBrowser("StreamChrome")
-        self._slots = asyncio.Semaphore(max(1, max_concurrent))
+        self.slots = DetectionSlots(max_concurrent)
 
-    async def fetch(self, url, platform, name, previous, proxy):
+    async def fetch(self, url, platform, name, previous, proxy) -> tuple[StreamData | None, str]:
         if sys.platform != "win32" or not url.startswith(("https://", "http://")):
-            return None
+            return None, ""
         if proxy and "@" in proxy:
             logger.info("[{}] Chrome 不支持当前代理认证方式，保留原解析结果", platform)
-            return None
+            return None, ""
         room = urlsplit(url)
         site = get_platform_info(room._replace(query="", fragment="").geturl())[0]
         if not site or room.path.lower().endswith((".m3u8", ".flv")):
-            return None
+            return None, ""
         try:
-            async with asyncio.timeout(22), self._slots, self._chrome.page(_StreamTab, url, proxy=proxy) as tab:
+            async with asyncio.timeout(22), self.slots, self._chrome.page(_StreamTab, url, proxy=proxy) as tab:
                 if not tab:
-                    return None
+                    return None, "chrome_unavailable"
                 last_player = None
                 for _ in range(24):
                     await asyncio.sleep(0.5)
@@ -103,9 +104,9 @@ class StreamBrowser:
                         continue
                     current = urlsplit(player["url"])
                     if get_platform_info(current._replace(query="", fragment="").geturl())[0] != site:
-                        return None
+                        return None, "chrome_mismatch"
                     if current.hostname == room.hostname and current.path.rstrip("/") != room.path.rstrip("/"):
-                        return None
+                        return None, "chrome_mismatch"
                     source = await tab.source(player, previous and previous.is_live)
                     if not source:
                         last_player = player
@@ -123,10 +124,11 @@ class StreamBrowser:
                         flv_url=source if flv else None,
                         m3u8_url=None if flv else source,
                         extra=previous.extra if previous else None,
-                    )
+                    ), ""
         except (OSError, RuntimeError, ValueError, WebSocketException) as exc:
             logger.info("[{}] Chrome 兜底未取到直播流，{}", platform, type(exc).__name__)
-        return None
+            return None, "chrome_timeout" if isinstance(exc, TimeoutError) else "chrome_failed"
+        return None, "chrome_no_stream"
 
     async def close(self):
         await self._chrome.close()

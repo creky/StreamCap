@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 
 import flet as ft
 
+from ...core.config.config_manager import DEFAULT_DETECTION_CONCURRENCY, detection_concurrency
 from ...core.runtime.paths import default_recordings_dir
 from ...core.runtime.scheduled_shutdown import MAX_QUICK_SHUTDOWN_HOURS
 from ...models.media.audio_format_model import AudioFormat
@@ -150,6 +151,11 @@ class SettingsPage(PageBase):
             self.user_config = self.default_config.copy()
             self.user_config["language"] = ui_language
             self.app.services.settings_config.adopt_user_config(self.user_config)
+            await self.app.record_manager.kuaishou_monitor.sync_login_mode()
+            await self.app.record_manager.set_detection_concurrency(
+                detection_concurrency(self.user_config.get("platform_max_concurrent_requests"))
+                or DEFAULT_DETECTION_CONCURRENCY
+            )
             self.app.language_manager.notify_observers()
             self.page.run_task(self.load)
             await self.config_manager.save_user_config(self.user_config)
@@ -178,9 +184,21 @@ class SettingsPage(PageBase):
         self.app.dialog_area.content.open = True
         self.app.dialog_area.update()
 
+    def finish_detection_concurrency(self, e):
+        e.control.value = str(self.app.record_manager.max_concurrent)
+        e.control.update()
+
     async def on_change(self, e):
         """Handle changes in any input field and trigger auto-save."""
         key = e.control.data
+        if key == "platform_max_concurrent_requests":
+            limit = detection_concurrency(e.data)
+            if limit is None:
+                return
+            self.user_config[key] = str(limit)
+            await self.app.record_manager.set_detection_concurrency(limit)
+            await self.config_manager.save_user_config(self.user_config)
+            return
         if key == "default_live_source":
             self.user_config[key] = e.control.value
         elif isinstance(e.control, (ft.Switch, ft.Checkbox)):
@@ -189,6 +207,16 @@ class SettingsPage(PageBase):
         else:
             # For other controls, e.data is string
             self.user_config[key] = e.data
+
+        if key == "use_kuaishou_login":
+            enabled = self.user_config[key]
+            self.app.services.settings_config.user_config[key] = enabled
+            self.kuaishou_cookie_field.value = self.get_cookies_value("kuaishou") if enabled else ""
+            self.kuaishou_cookie_row.visible = enabled
+            self.tab_cookies.update()
+            await self.app.record_manager.kuaishou_monitor.sync_login_mode()
+            await self.config_manager.save_user_config(self.user_config)
+            return
 
         if key in ["folder_name_platform", "folder_name_author", "folder_name_time", "folder_name_title"]:
             for recording in self.app.record_manager.recordings:
@@ -204,11 +232,9 @@ class SettingsPage(PageBase):
 
         if key == "loop_time_seconds":
             self.app.record_manager.initialize_dynamic_state()
-        if key == "enable_rate_limit" and not self.user_config[key]:
-            self.app.services.run_coro(self.app.record_manager.kuaishou_monitor.clear_limits())
         if key in {"scheduled_shutdown_enabled", "scheduled_shutdown_time"}:
             await self.app.shutdown_manager.reschedule()
-        save_delay = 0 if key in {"enable_proxy", "enable_rate_limit", "default_live_source"} else None
+        save_delay = 0 if key in {"enable_proxy", "default_live_source"} else None
         self.page.run_task(self.delay_handler.start_task_timer, self.save_user_config_after_delay, save_delay)
         self.has_unsaved_changes["user_config"] = True
 
@@ -450,15 +476,6 @@ class SettingsPage(PageBase):
                             ),
                         ),
                         self.create_setting_row(
-                            self._["enable_rate_limit"],
-                            ft.Switch(
-                                value=self.get_config_value("enable_rate_limit", True),
-                                data="enable_rate_limit",
-                                on_change=self.on_change,
-                                tooltip=self._["enable_rate_limit_tip"],
-                            ),
-                        ),
-                        self.create_setting_row(
                             self._["recording_strategy"],
                             ft.Dropdown(
                                 options=[
@@ -578,11 +595,15 @@ class SettingsPage(PageBase):
                         self.create_setting_row(
                             self._["platform_max_concurrent_requests"],
                             ft.TextField(
-                                value=str(self.get_config_value("platform_max_concurrent_requests", 3)),
+                                value=str(self.app.record_manager.max_concurrent),
                                 width=100,
                                 data="platform_max_concurrent_requests",
+                                keyboard_type=ft.KeyboardType.NUMBER,
+                                input_filter=ft.InputFilter(allow=True, regex_string=r"[0-9]"),
                                 on_change=self.on_change,
-                                hint_text=self._["platform_max_concurrent_requests_tip"],
+                                on_blur=self.finish_detection_concurrency,
+                                on_submit=self.finish_detection_concurrency,
+                                tooltip=self._["platform_max_concurrent_requests_tip"],
                             ),
                         ),
                         self.create_setting_row(
@@ -1053,11 +1074,40 @@ class SettingsPage(PageBase):
         ]
 
         setting_rows = []
+        use_login = self.user_config.get("use_kuaishou_login") is True
         for platform in platforms:
+            if platform == "kuaishou":
+                setting_rows.append(self.create_setting_row(
+                    self._["use_kuaishou_login"],
+                    ft.Switch(
+                        value=use_login, data="use_kuaishou_login", on_change=self.on_change,
+                        tooltip=self._["use_kuaishou_login_tip"],
+                    ),
+                ))
             cookie_field = ft.TextField(
-                value=self.get_cookies_value(platform), width=500, data=platform, on_change=self.on_cookies_change
+                value=self.get_cookies_value(platform) if platform != "kuaishou" or use_login else "",
+                width=500, data=platform, on_change=self.on_cookies_change,
             )
-            setting_rows.append(self.create_setting_row(self._[f"{platform}_cookie"], cookie_field))
+            control = cookie_field
+            if platform == "kuaishou" and sys.platform == "win32" and not self.app.page.web:
+                cookie_field.expand = True
+                cookie_field.on_focus = lambda e: self.set_focused_control(e.control)
+                control = ft.Row(
+                    [
+                        cookie_field,
+                        ft.OutlinedButton(
+                            self._["kuaishou_login_button"], icon=ft.Icons.QR_CODE,
+                            on_click=self.app.open_kuaishou_login,
+                        ),
+                    ],
+                    width=500,
+                )
+            row = self.create_setting_row(self._[f"{platform}_cookie"], control)
+            if platform == "kuaishou":
+                self.kuaishou_cookie_field = cookie_field
+                self.kuaishou_cookie_row = row
+                row.visible = use_login
+            setting_rows.append(row)
 
         return ft.Column(
             [

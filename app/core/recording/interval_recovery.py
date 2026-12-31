@@ -16,7 +16,7 @@ from .recording_strategy import (
     FFmpegError,
     MediaMismatchError,
     audio_duration,
-    check_durations,
+    check_merged_media,
     frame_count,
     interval_workspace,
     media_duration,
@@ -41,6 +41,10 @@ class Clip:
     @property
     def start(self):
         return self.stat.st_mtime - self.seconds
+
+    @property
+    def video_format(self):
+        return self.streams[0], dict(self.streams[1]).get(b"Video")
 
     def unchanged(self):
         return source_unchanged(self.path, self.stat)
@@ -254,24 +258,17 @@ async def inspect_clip(services, path, *, verify=False):
     return clip
 
 
-async def verify_conversion(services, clips, output, *, repair=False):
-    seconds = sum(clip.seconds for clip in clips)
+async def verify_conversion(services, clips, output, *, timings, repair=False):
     result = await inspect_clip(services, output, verify=True)
     if repair:
-        # Re-encoding changes the keyframes. Check dimensions and stream types as well as frame and sample counts.
-        same_video = result.streams[0] == clips[0].streams[0] and (
-            sorted(kind for kind, _ in result.streams[1]) == sorted(kind for kind, _ in clips[0].streams[1])
-        )
+        same_video = result.streams[0] == clips[0].streams[0]
     else:
-        same_video = result.streams == clips[0].streams and result.keys == tuple(
+        same_video = result.video_format == clips[0].video_format and result.keys == tuple(
             key for clip in clips for key in clip.keys
         )
     if not same_video or result.frames != sum(clip.frames for clip in clips):
         raise MediaMismatchError("转换结果与原片不一致")
-    await check_durations(
-        services, [clip.path for clip in clips], [(result.audio_seconds, result.seconds, result.frames)], seconds,
-        repair=repair, tolerance=max(1, len(clips) * 0.25), keys_match=not repair,
-    )
+    check_merged_media(timings, [(result.audio_seconds, result.seconds, result.frames)])
     if not all(clip.unchanged() for clip in clips):
         raise OSError("转换过程中原片发生变化")
 
@@ -363,20 +360,10 @@ async def _recover_group(services, clips, *, author=None, keep_original=False, p
     if shutil.disk_usage(folder).free < reserve + required * (2 if mixed else 1):
         raise OSError("磁盘可用空间不足")
     async with interval_workspace(folder) as work:
-        paths = []
-        for index, clip in enumerate(clips):
-            path = clip.path
-            if mixed and path.suffix == ".mp4":
-                # The concat demuxer requires matching time bases.
-                path = Path(work) / f"{index}.ts"
-                await run_ffmpeg(services, [
-                    "ffmpeg", "-n", "-v", "error", "-xerror", "-i", str(clip.path), "-map", "0",
-                    "-c", "copy", "-f", "mpegts", str(path),
-                ])
-            paths.append(path)
+        paths = [clip.path for clip in clips]
         try:
-            (output,) = await merge_parts(services, paths, work, "mp4")
-            await verify_conversion(services, clips, output)
+            (output,), timings = await merge_parts(services, paths, work, "mp4")
+            await verify_conversion(services, clips, output, timings=timings)
         except FFmpegError as exc:
             if not re.search(
                 rb"corrupt decoded frame|error while decoding MB|\[vost#[^\n]+Not yet implemented|"
@@ -387,8 +374,8 @@ async def _recover_group(services, clips, *, author=None, keep_original=False, p
             if not services.recording_enabled:
                 return
             logger.warning("视频封装或解码异常，尝试重新编码并保留原片：{}", paths)
-            (output,) = await merge_parts(services, paths, work, "mp4", repair=True)
-            await verify_conversion(services, clips, output, repair=True)
+            (output,), timings = await merge_parts(services, paths, work, "mp4", repair=True)
+            await verify_conversion(services, clips, output, repair=True, timings=timings)
             keep_original = True
         if not services.recording_enabled:
             return
@@ -461,7 +448,7 @@ async def retry_recordings(manager, paths, author, keep_original, attempt, sched
                 )
             group = []
             continue
-        if not group or path.parent != group[-1].path.parent or clip.streams != group[-1].streams:
+        if not group or path.parent != group[-1].path.parent or clip.video_format != group[-1].video_format:
             group = []
             groups.append(group)
         group.append(clip)
@@ -568,7 +555,7 @@ async def recover_recordings(manager, started):
         for clip in sorted(unique, key=lambda c: c.start):
             # Hourly captures can be separated by up to one interval.
             if (
-                not groups or not author or clip.streams != previous.streams
+                not groups or not author or clip.video_format != previous.video_format
                 or clip.start - previous.stat.st_mtime > 3600 or any(clip.overlaps(item) for item in groups[-1])
             ):
                 groups.append([])

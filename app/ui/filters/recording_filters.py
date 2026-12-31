@@ -4,18 +4,25 @@ from ..components.state.recording_card_state import RecordingCardState
 
 class RecordingFilters:
     UNKNOWN_LIVE_STATUSES = (
-        RecordingStatus.NOT_IN_SCHEDULED_CHECK, RecordingStatus.AWAITING_ROOM_STATUS, RecordingStatus.KUAISHOU_COOLDOWN,
-        RecordingStatus.KUAISHOU_PAGE_WAIT, RecordingStatus.KUAISHOU_CDP_LOGIN,
+        RecordingStatus.NOT_IN_SCHEDULED_CHECK,
+        RecordingStatus.AWAITING_ROOM_STATUS,
+        RecordingStatus.KUAISHOU_CDP_LOGIN,
+        RecordingStatus.KUAISHOU_VERIFICATION_REQUIRED,
     )
+
     @staticmethod
     def _is_error_status(recording) -> bool:
-        return not recording.paused_today and recording.status_info in RecordingCardState.ERROR_STATUSES
+        return (
+            not recording.paused_today and not recording.account_check_blocked
+            and recording.status_info in RecordingCardState.ERROR_STATUSES
+        )
 
     @staticmethod
     def _is_live_status(recording) -> bool:
         return (
             (recording.is_live or recording.status_info == RecordingStatus.KUAISHOU_LIVE_WAIT)
             and not recording.paused_today
+            and not recording.account_check_blocked
             and recording.monitor_status
             and not recording.is_recording
             and recording.status_info not in RecordingCardState.ERROR_STATUSES
@@ -28,6 +35,7 @@ class RecordingFilters:
             not recording.is_live
             and recording.status_info != RecordingStatus.KUAISHOU_LIVE_WAIT
             and not recording.paused_today
+            and not recording.account_check_blocked
             and recording.monitor_status
             and recording.status_info not in RecordingCardState.ERROR_STATUSES
             and recording.status_info not in RecordingFilters.UNKNOWN_LIVE_STATUSES
@@ -37,6 +45,7 @@ class RecordingFilters:
     def _is_stopped_status(recording) -> bool:
         return (
             recording.paused_today
+            or recording.account_check_blocked
             or not recording.monitor_status
             or recording.status_info == RecordingStatus.NOT_IN_SCHEDULED_CHECK
         )

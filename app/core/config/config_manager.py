@@ -11,6 +11,15 @@ from ...utils.logger import logger
 from ..runtime.paths import config_dir
 
 T = TypeVar("T")
+DEFAULT_DETECTION_CONCURRENCY = 10
+
+
+def detection_concurrency(value) -> int | None:
+    try:
+        limit = int(str(value))
+    except ValueError:
+        return None
+    return limit if limit > 0 else None
 
 
 class ConfigManager:
@@ -62,16 +71,28 @@ class ConfigManager:
         if not config and not (getattr(sys, "frozen", False) and sys.platform == "win32"):
             shutil.copy(self.default_config_path, self.user_config_path)
             config = self.load_user_config()
-        if not config or config.get("hls_default_migrated"):
+        if not config or not self._upgrade_settings(config):
             return
-        # Older versions stored the default and an explicit FLV choice identically.
-        config.update(default_live_source="HLS", hls_default_migrated=True)
         try:
             self._write_config(self.user_config_path, json.dumps(config, ensure_ascii=False, indent=4))
         except OSError as exc:
-            logger.warning("保存直播源偏好失败，暂时沿用原配置：{}", exc)
+            logger.warning("保存升级后的设置失败，暂时沿用原配置：{}", exc)
             return
-        logger.info("已将旧版默认直播源迁移为 HLS")
+        logger.info("已更新旧版设置")
+
+    @staticmethod
+    def _upgrade_settings(config):
+        changed = False
+        if not config.get("hls_default_migrated"):
+            config.update(default_live_source="HLS", hls_default_migrated=True)
+            changed = True
+        limit = detection_concurrency(config.get("platform_max_concurrent_requests"))
+        if not config.get("detection_concurrency_migrated") or limit is None:
+            if limit is None or limit == 3:
+                config["platform_max_concurrent_requests"] = str(DEFAULT_DETECTION_CONCURRENCY)
+            config["detection_concurrency_migrated"] = True
+            changed = True
+        return changed
 
     def init_cookies_config(self):
         cookies_config = {}
@@ -108,8 +129,8 @@ class ConfigManager:
     def load_default_config(self):
         defaults = self._load_config(self.default_config_path, "An error occurred while loading default config")
         # Windows upgrades preserve the original config/default_settings.json beside the executable.
-        if defaults and not defaults.get("hls_default_migrated"):
-            defaults.update(default_live_source="HLS", hls_default_migrated=True)
+        if defaults:
+            self._upgrade_settings(defaults)
         return defaults
 
     def load_user_config(self):

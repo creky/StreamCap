@@ -17,6 +17,16 @@ class LogEntry:
     reason: str
     detail: str
     seconds: int | None
+    additional: tuple[tuple[str, str], ...] = ()
+
+    def description(self, language):
+        lines = []
+        for key, value in ((self.reason, self.detail), *self.additional):
+            line = language.get(key, language["LIVE_STATUS_CHECK_ERROR"]).format(detail=value)
+            if lines and not key.startswith("chrome_"):
+                line = language["check_retry_detail"].format(detail=line)
+            lines.append(line)
+        return "\n".join(lines)
 
     @property
     def is_error(self):
@@ -50,6 +60,17 @@ def ffmpeg_diagnostics(stderr: bytes) -> str:
 
 def failure_reason(error, fallback):
     # Only pass known categories and numeric codes to the UI. Raw errors can contain signed URLs.
+    if fallback == "check_failed":
+        if "进房失败" in str(error):
+            return "room_entry_failed", ""
+        if "正在直播，但未返回可用直播流" in str(error):
+            return "stream_unavailable", ""
+        # Streamget wraps httpx errors with "raise ... from None".
+        if isinstance(error, RuntimeError):
+            error = error.__cause__ or error.__context__ or error
+        status = getattr(getattr(error, "response", None), "status_code", None)
+        if isinstance(status, int) and 400 <= status < 600:
+            return "http", str(status)
     message = str(error).lower()
     if getattr(error, "winerror", None) in (3, 15, 21, 53, 67):
         return "directory", ""
@@ -90,8 +111,9 @@ class RecordingLog:
     def reset(self, rec):
         with self._lock:
             self._broadcasts.pop(rec, None)
+            rec.last_failure = None
 
-    def add(self, rec, event, reason="", detail="", *, elapsed=0):
+    def add(self, rec, event, reason="", detail="", additional=(), *, elapsed=0):
         with self._lock:
             state = self._broadcasts.setdefault(rec, Broadcast())
             state.seconds += max(0, elapsed)
@@ -110,22 +132,18 @@ class RecordingLog:
                     event = "resumed"
                 state.started = True
 
-            signature = event, reason, detail
+            signature = event, reason, detail, additional
+            seconds = int(state.seconds) if state.started and event not in ("live", "started") else None
+            entry = LogEntry(
+                datetime.now(), rec.platform or rec.platform_key or "", rec.streamer_name or "",
+                event, reason, detail, seconds, additional,
+            )
+            if entry.is_error and reason not in ("conversion_failed", "merge_failed"):
+                rec.last_failure = entry
             if state.last == signature:
                 return
             state.last = signature
-            seconds = int(state.seconds) if state.started and event not in ("live", "started") else None
-            self._entries.appendleft(
-                LogEntry(
-                    datetime.now(),
-                    rec.platform or rec.platform_key or "",
-                    rec.streamer_name or "",
-                    event,
-                    reason,
-                    detail,
-                    seconds,
-                )
-            )
+            self._entries.appendleft(entry)
             self.revision += 1
             if event == "offline":
                 self._broadcasts.pop(rec)
@@ -134,13 +152,15 @@ class RecordingLog:
         status = rec.status_info
         if status == RecordingStatus.NOT_RECORDING_SPACE and self.storage_error:
             self.add(rec, "error", self.storage_error)
+        elif status == RecordingStatus.RECORDING_ERROR and failure:
+            self.add(rec, *failure)
         elif status in (RecordingStatus.STRATEGY_PAUSED, RecordingStatus.STRATEGY_COMPLETE):
             self.add(rec, "paused" if status == RecordingStatus.STRATEGY_PAUSED else "complete", status)
         elif status in (
             RecordingStatus.KUAISHOU_LOGIN_REQUIRED,
             RecordingStatus.KUAISHOU_CDP_LOGIN,
+            RecordingStatus.KUAISHOU_VERIFICATION_REQUIRED,
             RecordingStatus.KUAISHOU_TIMEOUT,
-            RecordingStatus.KUAISHOU_COOLDOWN,
             RecordingStatus.KUAISHOU_LIVE_WAIT,
             RecordingStatus.LIVE_STATUS_CHECK_ERROR,
         ):

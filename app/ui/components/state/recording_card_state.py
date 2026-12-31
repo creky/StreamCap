@@ -7,18 +7,19 @@ from ....models.recording.recording_status_model import CardStateType, Recording
 class RecordingCardState:
     ERROR_STATUSES = [
         RecordingStatus.RECORDING_ERROR, RecordingStatus.LIVE_STATUS_CHECK_ERROR,
+        RecordingStatus.NOT_RECORDING_SPACE,
         RecordingStatus.KUAISHOU_LOGIN_REQUIRED, RecordingStatus.KUAISHOU_TIMEOUT,
     ]
 
     @staticmethod
     def get_card_state(recording: Recording) -> CardStateType:
-        if recording.paused_today or not recording.monitor_status:
+        if recording.paused_today or recording.account_check_blocked or not recording.monitor_status:
             return CardStateType.STOPPED
         if recording.is_recording:
             return CardStateType.RECORDING
         elif recording.status_info in (
-            RecordingStatus.KUAISHOU_QUEUED, RecordingStatus.KUAISHOU_COOLDOWN, RecordingStatus.KUAISHOU_PAGE_WAIT,
-            RecordingStatus.KUAISHOU_CDP_LOGIN,
+            RecordingStatus.KUAISHOU_QUEUED, RecordingStatus.KUAISHOU_CDP_LOGIN,
+            RecordingStatus.KUAISHOU_VERIFICATION_REQUIRED,
         ):
             return CardStateType.MONITORING
         elif recording.status_info in RecordingCardState.ERROR_STATUSES:
@@ -49,7 +50,7 @@ class RecordingCardState:
 
     @staticmethod
     def get_status_label_config(recording: Recording, language_dict: dict) -> dict:
-        if recording.paused_today:
+        if recording.paused_today or (recording.banned_today and recording.monitor_status):
             return {
                 "text": language_dict.get("paused_today"),
                 "bgcolor": ft.Colors.ORANGE,
@@ -103,32 +104,66 @@ class RecordingCardState:
             config["width"] = None
         elif state == CardStateType.LIVE and recording.status_info == RecordingStatus.KUAISHOU_LIVE_WAIT:
             config["text"] = language_dict["kuaishou_live_wait_label"]
-            config["tooltip"] = language_dict[recording.status_info]
-            config["width"] = None
-        elif state == CardStateType.MONITORING and recording.status_info == RecordingStatus.KUAISHOU_CDP_LOGIN:
-            config["text"] = language_dict[recording.status_info]
-            config["tooltip"] = language_dict["kuaishou_scan_login"]
-            config["width"] = None
-        elif state == CardStateType.MONITORING and recording.status_info == RecordingStatus.KUAISHOU_QUEUED:
-            config["text"] = language_dict[recording.status_info]
+            config["tooltip"] = RecordingCardState.status_message(recording, language_dict)
             config["width"] = None
         elif state == CardStateType.MONITORING and recording.status_info in (
-            RecordingStatus.KUAISHOU_COOLDOWN, RecordingStatus.KUAISHOU_PAGE_WAIT
+            RecordingStatus.KUAISHOU_CDP_LOGIN, RecordingStatus.KUAISHOU_QUEUED,
+            RecordingStatus.KUAISHOU_VERIFICATION_REQUIRED,
         ):
-            label = (
-                "kuaishou_retry_at"
-                if recording.status_info == RecordingStatus.KUAISHOU_COOLDOWN
-                else "kuaishou_next_check"
-            )
-            config["text"] = language_dict[label].format(time=recording.kuaishou_resume_time)
-            config["tooltip"] = language_dict[recording.status_info].format(time=recording.kuaishou_resume_time)
+            config["text"] = language_dict[recording.status_info]
+            if recording.status_info == RecordingStatus.KUAISHOU_CDP_LOGIN:
+                config["tooltip"] = language_dict["kuaishou_scan_login"]
+            elif recording.status_info == RecordingStatus.KUAISHOU_VERIFICATION_REQUIRED:
+                config["bgcolor"] = ft.Colors.ORANGE
+                config["text_color"] = ft.Colors.WHITE
             config["width"] = None
         elif state == CardStateType.ERROR and recording.status_info in (
             RecordingStatus.KUAISHOU_LOGIN_REQUIRED, RecordingStatus.KUAISHOU_TIMEOUT
         ):
             config["text"] = language_dict[recording.status_info]
             config["width"] = None
+        elif state == CardStateType.ERROR:
+            failure = recording.last_failure
+            reason = failure.reason if failure else ""
+            if recording.status_info == RecordingStatus.LIVE_STATUS_CHECK_ERROR:
+                key = {
+                    "room_entry_failed": "room_entry_label",
+                    "timeout": "check_timeout_label",
+                    "stream_unavailable": "stream_failed_label",
+                }.get(reason, "check_failed_label")
+                if reason == "http" and failure.detail in ("444", "429"):
+                    key = "request_limited_label"
+            elif reason == "directory":
+                key = "directory_failed_label"
+            elif reason == "disk" or recording.status_info == RecordingStatus.NOT_RECORDING_SPACE:
+                key = "disk_full_label"
+            else:
+                key = "recording_error"
+            config["text"] = language_dict[key]
+            config["width"] = None
+            config["tooltip"] = RecordingCardState.status_message(recording, language_dict)
         return config
+
+    @staticmethod
+    def status_message(recording: Recording, language_dict: dict) -> str:
+        if recording.status_info in (
+            RecordingStatus.LIVE_STATUS_CHECK_ERROR, RecordingStatus.RECORDING_ERROR,
+            RecordingStatus.NOT_RECORDING_SPACE,
+        ):
+            failure = recording.last_failure
+            if recording.status_info == RecordingStatus.LIVE_STATUS_CHECK_ERROR:
+                lines = [language_dict["check_failed_title"].format(platform=recording.platform or "")]
+                if failure:
+                    lines.append(failure.description(language_dict["logs_page"]))
+                if recording.monitor_status and not recording.paused_today:
+                    lines.append(language_dict["check_retry"])
+                return "\n".join(lines)
+            if failure:
+                return failure.description(language_dict["logs_page"])
+        if recording.status_info == RecordingStatus.KUAISHOU_LIVE_WAIT and recording.kuaishou_wait_reason:
+            reason = language_dict[recording.kuaishou_wait_reason]
+            return f"{language_dict['kuaishou_live_wait_label']}\n{reason}"
+        return language_dict[recording.status_info]
 
     @staticmethod
     def get_display_title(recording: Recording, language_dict: dict) -> str:

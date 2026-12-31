@@ -2,6 +2,7 @@ import flet as ft
 
 from ....messages.message_pusher import MessagePusher
 from ....models.recording.recording_status_model import RecordingStatus
+from ..state.recording_card_state import RecordingCardState
 
 
 class CardDialog(ft.AlertDialog):
@@ -21,6 +22,7 @@ class CardDialog(ft.AlertDialog):
 
     def load(self):
         language = self.app.language_manager.language
+        self._["logs_page"] = language["logs_page"]
         for key in ("recording_card", "recording_manager", "base", "video_quality", "recording_dialog"):
             self._.update(language.get(key, {}))
 
@@ -41,9 +43,9 @@ class CardDialog(ft.AlertDialog):
         scheduled_time_range = recording.scheduled_time_range or self._["none"]
         save_path = recording.recording_dir or self._["no_recording_dir_tip"]
         status_info = RecordingStatus.MONITORING if recording.monitor_status else RecordingStatus.STOPPED_MONITORING
-        recording_status_info = self._[recording.status_info or status_info]
-        if recording.status_info in (RecordingStatus.KUAISHOU_COOLDOWN, RecordingStatus.KUAISHOU_PAGE_WAIT):
-            recording_status_info = recording_status_info.format(time=recording.kuaishou_resume_time)
+        recording_status_info = (
+            RecordingCardState.status_message(recording, self._) if recording.status_info else self._[status_info]
+        )
         should_push_message = MessagePusher.should_push_message(self.app.settings, recording, message_type="other")
         message_push = self._["enabled"] if should_push_message else self._["disabled"]
         if not should_push_message and recording.enabled_message_push:

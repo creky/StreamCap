@@ -64,6 +64,8 @@ class BackendServices:
         if not cookies:
             return
         async with self._cookies_update_lock:
+            if not self.settings_config.use_kuaishou_login:
+                return
             config = self.settings_config.cookies_config
             current = {}
             for item in (config.get("kuaishou") or "").split(";"):

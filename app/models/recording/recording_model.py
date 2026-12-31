@@ -71,9 +71,7 @@ class Recording:
         self.platform_user_id = platform_user_id
         self.douyin_sec_uid = None
         self.kuaishou_profile_url = None
-        self.kuaishou_resume_time = ""
-        self.kuaishou_ignored_limits = set()
-        self.kuaishou_retry = None
+        self.kuaishou_wait_reason = None
         self.duplicate_names = []
         self.scheduled_time_range = None
         self.title = f"{streamer_name} - {self.quality}"
@@ -97,7 +95,9 @@ class Recording:
         self.is_checking = False
         self.showed_checking_status = False
         self.status_info = None
+        self.last_failure = None
         self.account_status = None
+        self.account_banned_date = None
         self.live_title = None
         self.live_url = None
         self.detection_time = None
@@ -109,6 +109,14 @@ class Recording:
     @property
     def paused_today(self) -> bool:
         return self.skip_recording_date == date.today().isoformat()
+
+    @property
+    def banned_today(self) -> bool:
+        return self.account_status == "user_banned" and self.account_banned_date == date.today().isoformat()
+
+    @property
+    def account_check_blocked(self) -> bool:
+        return self.account_status == "user_deleted" or self.banned_today
 
     @property
     def has_pending_recording(self) -> bool:
@@ -149,6 +157,7 @@ class Recording:
             **({"kuaishou_profile_url": self.kuaishou_profile_url} if self.kuaishou_profile_url else {}),
             "live_url": self.live_url,
             "account_status": self.account_status,
+            **({"account_banned_date": self.account_banned_date} if self.account_banned_date else {}),
             "only_notify_no_record": self.only_notify_no_record,
             "flv_use_direct_download": self.flv_use_direct_download,
             "video_bitrate": self.video_bitrate,
@@ -185,6 +194,10 @@ class Recording:
         recording.platform_key = data.get("platform_key")
         recording.live_url = data.get("live_url")
         recording.account_status = data.get("account_status")
+        if recording.account_status == "user_deleted":
+            recording.monitor_status = False
+        elif recording.account_status == "user_banned":
+            recording.account_banned_date = data.get("account_banned_date")
         recording.skip_recording_date = data.get("skip_recording_date")
         recording.recording_strategy = data.get("recording_strategy", "inherit")
         recording.strategy_state = data.get("strategy_state") or {}
