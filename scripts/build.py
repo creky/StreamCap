@@ -78,14 +78,6 @@ def bundled_ffmpeg_source(target_platform: str) -> Path:
     raise ValueError(target_platform)
 
 
-def bundled_node_source(target_platform: str) -> Path:
-    if target_platform == "macos":
-        return VENDOR_DIR / "node" / "macos" / "node"
-    if target_platform == "windows":
-        return VENDOR_DIR / "node" / "windows" / "node.exe"
-    raise ValueError(target_platform)
-
-
 def pyinstaller_command(args: argparse.Namespace, target_platform: str) -> list[str]:
     contents_directory = "_internal" if target_platform == "windows" else "."
     launcher = (
@@ -108,8 +100,6 @@ def pyinstaller_command(args: argparse.Namespace, target_platform: str) -> list[
         "_multiprocessing",
         "--hidden-import",
         "tzdata",
-        "--collect-data",
-        "streamget",
         "--name",
         APP_NAME,
         "--noconfirm",
@@ -136,12 +126,6 @@ def pyinstaller_command(args: argparse.Namespace, target_platform: str) -> list[
             command.extend(["--add-data", add_data_arg(str(ffmpeg_license), "ffmpeg", target_platform)])
     elif target_platform != "windows" and args.bundle_ffmpeg:
         print(f"Bundled FFmpeg not found, skipping: {ffmpeg_source}")
-
-    node_source = bundled_node_source(target_platform)
-    if args.bundle_node and node_source.is_file():
-        command.extend(["--add-data", add_data_arg(str(node_source), "node", target_platform)])
-    elif args.bundle_node:
-        print(f"Bundled Node.js not found, skipping: {node_source}")
 
     if args.clean:
         command.append("--clean")
@@ -222,14 +206,8 @@ def parse_args() -> argparse.Namespace:
         action="store_false",
         help="Do not bundle vendor FFmpeg even if present.",
     )
-    parser.add_argument(
-        "--no-bundle-node",
-        dest="bundle_node",
-        action="store_false",
-        help="Do not bundle vendor Node.js even if present.",
-    )
     parser.add_argument("--no-clean", dest="clean", action="store_false", help="Do not pass --clean to PyInstaller.")
-    parser.set_defaults(bundle_ffmpeg=True, bundle_node=True, clean=True)
+    parser.set_defaults(bundle_ffmpeg=True, clean=True)
     return parser.parse_args()
 
 

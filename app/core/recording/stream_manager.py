@@ -406,11 +406,10 @@ class LiveStreamRecorder:
         return stream_info.record_url or hls or flv
 
     def _normalize_record_url(self, url: str):
-        http_record_list = ["shopee", "migu"]
         if self.user_config.get("force_https_recording") and url.startswith("http://"):
             url = url.replace("http://", "https://")
 
-        if self.platform_key in http_record_list:
+        if self.platform_key == "shopee":
             url = url.replace("https://", "http://")
         return url
 

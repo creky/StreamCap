@@ -42,8 +42,6 @@ try {
         }
     }
 
-    $streamgetJsPath = Join-Path $streamgetRoot "streamget\js"
-
     Write-Host "Running flet pack..."
     & flet pack .\main.py `
         -D `
@@ -59,8 +57,7 @@ try {
         --copyright "Copyright (C) 2025 by Hmily" `
         --add-data "assets;assets" `
         --add-data "config;config" `
-        --add-data "locales;locales" `
-        --add-data "$streamgetJsPath;streamget\js"
+        --add-data "locales;locales"
 
     if ($LASTEXITCODE -ne 0) {
         throw "flet pack failed."
@@ -72,9 +69,6 @@ try {
     Copy-Item -Recurse -Force (Join-Path $projectRoot "assets") (Join-Path $flatBundleRoot "assets")
     Copy-Item -Recurse -Force (Join-Path $projectRoot "config") (Join-Path $flatBundleRoot "config")
     Copy-Item -Recurse -Force (Join-Path $projectRoot "locales") (Join-Path $flatBundleRoot "locales")
-
-    New-Item -ItemType Directory -Path (Join-Path $flatBundleRoot "streamget") -Force | Out-Null
-    Copy-Item -Recurse -Force $streamgetJsPath (Join-Path $flatBundleRoot "streamget\js")
 
     if (Test-Path $zipPath) {
         Remove-Item -Force $zipPath

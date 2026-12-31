@@ -3,7 +3,6 @@ import sys
 import flet as ft
 
 from ..scripts.ffmpeg_install import check_ffmpeg_installed, install_ffmpeg
-from ..scripts.node_install import check_nodejs_installed, install_nodejs
 from ..utils.logger import logger
 
 
@@ -32,18 +31,8 @@ class InstallationManager:
             if not installed and not config.get("hide_ffmpeg9_dialog"):
                 self.ffmpeg_prompt = self._["ffmpeg_tip"]
                 self.components_to_install.append({"name": "FFmpeg", "install_func": install_ffmpeg})
-                return
         elif not installed and not config.get("hide_install_dialog"):
             self.components_to_install.append({"name": "FFmpeg", "install_func": install_ffmpeg})
-        await self.check_node()
-
-    async def check_node(self):
-        if self.app.settings.user_config.get("hide_install_dialog"):
-            from ..scripts.node_install import update_env_path
-
-            update_env_path()
-        elif not await check_nodejs_installed():
-            self.components_to_install.append({"name": "Node.js", "install_func": install_nodejs})
 
     async def install_component(self, component_info):
         install_func = component_info["name"]
@@ -196,9 +185,6 @@ class InstallationManager:
                 self.components_to_install.clear()
                 self.completed_components.clear()
                 self.failed_components.clear()
-                await self.check_node()
-                if self.components_to_install:
-                    await self.show_install_dialog()
 
     async def on_install_clicked(self, _):
         await self.install_components()

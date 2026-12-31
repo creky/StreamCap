@@ -1,6 +1,6 @@
 # StreamCap Packaging Guide
 
-This document explains how to package the StreamCap desktop app with PyInstaller and how to prepare optional bundled FFmpeg / Node.js executables.
+This document explains how to package the StreamCap desktop app with PyInstaller and how to prepare optional bundled FFmpeg executables.
 
 ## Release Verification Policy
 
@@ -28,8 +28,7 @@ The script automatically:
 
 - Prepares the Flet desktop runtime archive.
 - Bundles `config`, `locales`, and `assets`.
-- Bundles `streamget` data files.
-- Bundles optional FFmpeg / Node.js executables when present.
+- Bundles optional FFmpeg executables when present.
 - On macOS, hides the outer PyInstaller Dock icon so only one StreamCap panda icon is shown.
 
 macOS output:
@@ -113,53 +112,6 @@ macOS:   ~/Library/Application Support/StreamCap/ffmpeg/ffmpeg
 Windows: %APPDATA%\StreamCap\ffmpeg\ffmpeg.exe
 ```
 
-## Bundled Node.js
-
-To bundle Node.js, prepare it first:
-
-```bash
-python scripts/download_nodejs.py
-```
-
-Download both supported platforms:
-
-```bash
-python scripts/download_nodejs.py --platform all
-```
-
-Specify a version:
-
-```bash
-python scripts/download_nodejs.py --version 22.12.0
-```
-
-Files are saved to:
-
-```text
-vendor/node/macos/node
-vendor/node/windows/node.exe
-```
-
-The script extracts only `node` / `node.exe`; it does not keep `npm`, `npx`, headers, docs, or other files.
-
-`scripts/build.py` automatically bundles the matching file when it exists. To skip bundled Node.js:
-
-```bash
-python scripts/build.py --no-bundle-node
-```
-
-Runtime behavior:
-
-- If `node` is already available on `PATH`, the bundled version is not copied.
-- If `node` is not available and a bundled executable exists, it is copied to the user data directory.
-
-Destination:
-
-```text
-macOS:   ~/Library/Application Support/StreamCap/node/node
-Windows: %APPDATA%\StreamCap\node\node.exe
-```
-
 ## macOS Flet Notes
 
 StreamCap uses Flet desktop mode. On macOS, Flet uses `Flet.app` as the actual window process.
@@ -188,7 +140,7 @@ open dist/StreamCap.app
 
 ## User Data Directory
 
-In packaged builds, mutable files such as config, logs, FFmpeg, and Node.js are not written into the app bundle or installation directory.
+In packaged builds, mutable files such as config, logs, and FFmpeg are not written into the app bundle or installation directory.
 
 Locations:
 
@@ -207,7 +159,6 @@ Prepare optional bundled dependencies:
 
 ```bash
 python scripts/download_ffmpeg.py --platform all
-python scripts/download_nodejs.py --platform all
 ```
 
 Build:
@@ -222,8 +173,8 @@ Force re-download of the Flet desktop runtime archive:
 python scripts/build.py --refresh-flet
 ```
 
-Build without bundled FFmpeg / Node.js:
+Build without bundled FFmpeg:
 
 ```bash
-python scripts/build.py --no-bundle-ffmpeg --no-bundle-node
+python scripts/build.py --no-bundle-ffmpeg
 ```

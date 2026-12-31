@@ -28,7 +28,6 @@ PLATFORM_FOLDERS = {
     "lehai": "乐嗨直播",
     "lianjie": "连接直播",
     "maoerfm": "猫耳FM直播",
-    "migu": "咪咕直播",
     "netease": "网易CC直播",
     "piaopiao": "飘飘直播",
     "qiandurebo": "千度热播直播",

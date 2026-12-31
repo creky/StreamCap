@@ -73,7 +73,6 @@ def prepare_user_data_dir() -> None:
 
     if sys.platform != "win32":
         prepare_bundled_ffmpeg()
-    prepare_bundled_node()
 
 
 def prepare_bundled_ffmpeg() -> None:
@@ -91,25 +90,7 @@ def prepare_bundled_ffmpeg() -> None:
         target_executable.chmod(target_executable.stat().st_mode | 0o755)
 
 
-def prepare_bundled_node() -> None:
-    source_executable = resource_dir / "node" / f"node{EXECUTABLE_SUFFIX}"
-    target_dir = user_data_dir / "node"
-    target_executable = target_dir / f"node{EXECUTABLE_SUFFIX}"
-    if not source_executable.is_file() or target_executable.exists():
-        return
-    if shutil.which("node"):
-        return
-
-    target_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source_executable, target_executable)
-    if sys.platform != "win32":
-        target_executable.chmod(target_executable.stat().st_mode | 0o755)
-
-
 def prepend_user_bin_dirs() -> None:
-    directories = [user_data_dir / "node"]
-    if sys.platform != "win32":
-        directories.append(user_data_dir / "ffmpeg")
-    for directory in directories:
-        if directory.is_dir():
-            os.environ["PATH"] = str(directory) + os.pathsep + os.environ.get("PATH", "")
+    directory = user_data_dir / "ffmpeg"
+    if sys.platform != "win32" and directory.is_dir():
+        os.environ["PATH"] = str(directory) + os.pathsep + os.environ.get("PATH", "")

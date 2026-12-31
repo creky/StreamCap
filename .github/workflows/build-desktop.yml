@@ -46,9 +46,6 @@ jobs:
           pip install -r requirements.txt
           pip install pyinstaller
 
-      - name: Prepare bundled Node.js
-        run: python scripts/download_nodejs.py --platform windows --windows-arch x64
-
       - name: Build app
         run: |
           $buildArgs = @("--platform", "windows")
@@ -88,9 +85,6 @@ jobs:
 
       - name: Prepare bundled FFmpeg
         run: python scripts/download_ffmpeg.py --platform macos
-
-      - name: Prepare bundled Node.js
-        run: python scripts/download_nodejs.py --platform macos
 
       - name: Build app
         run: |

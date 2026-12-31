@@ -1,6 +1,6 @@
 # StreamCap 打包说明
 
-本文档说明如何使用 PyInstaller 打包 StreamCap 桌面应用，以及如何准备可选的内置 FFmpeg / Node.js。
+本文档说明如何使用 PyInstaller 打包 StreamCap 桌面应用，以及如何准备可选的内置 FFmpeg。
 
 ## 交付检查约定
 
@@ -28,8 +28,7 @@ python scripts/build.py
 
 - 准备 Flet desktop 运行资源。
 - 打包 `config`、`locales`、`assets`。
-- 打包 `streamget` 的数据文件。
-- 如果存在内置 FFmpeg / Node.js，则一起打包。
+- 如果存在内置 FFmpeg，则一起打包。
 - macOS 下隐藏外层 PyInstaller Dock 图标，只显示一个 StreamCap 熊猫图标。
 
 macOS 打包完成后产物为：
@@ -58,7 +57,7 @@ dist/StreamCap/
 
 Windows 使用 PyInstaller one-dir 结构：外层保留 `StreamCap.exe` 作为用户入口，运行依赖、资源文件和 DLL 放在 `_internal` 目录中。
 
-Windows 打包仅包含本平台使用的字体和图标，并排除未使用的 Pillow AVIF 解码模块。保留 Flet 桌面运行时和 Node.js，避免影响界面、播放和平台解析功能。
+Windows 打包仅包含本平台使用的字体和图标，并排除未使用的 Pillow AVIF 解码模块。保留 Flet 桌面运行时，避免影响界面、播放和平台解析功能。
 
 内置 FFmpeg 使用 Essentials 静态版，只携带 `ffmpeg.exe` 和许可证，不再携带完整共享版的 `av*.dll`、`sw*.dll`。当前精简包使用 8.1.2，下载来源和校验值保存在 `vendor/ffmpeg/windows/source.json`；替换版本时须核对录制、分段、转封装和音频编码能力。
 
@@ -117,53 +116,6 @@ macOS:   ~/Library/Application Support/StreamCap/ffmpeg/ffmpeg
 Windows: %APPDATA%\StreamCap\ffmpeg\ffmpeg.exe
 ```
 
-## 内置 Node.js
-
-如果希望打包时携带 Node.js，先执行：
-
-```bash
-python scripts/download_nodejs.py
-```
-
-下载当前平台。下载两个平台：
-
-```bash
-python scripts/download_nodejs.py --platform all
-```
-
-指定版本：
-
-```bash
-python scripts/download_nodejs.py --version 22.12.0
-```
-
-文件会保存到：
-
-```text
-vendor/node/macos/node
-vendor/node/windows/node.exe
-```
-
-脚本只提取 `node` / `node.exe`，不会保留 `npm`、`npx`、headers 或 docs。
-
-打包时 `scripts/build.py` 会自动检测这些文件；存在则打进包里。若不想打包 Node.js：
-
-```bash
-python scripts/build.py --no-bundle-node
-```
-
-运行时逻辑：
-
-- 如果系统 `PATH` 中已经有 `node`，不会复制内置版本。
-- 如果系统没有 `node`，且包内带了 Node.js，则复制到用户数据目录。
-
-目标位置：
-
-```text
-macOS:   ~/Library/Application Support/StreamCap/node/node
-Windows: %APPDATA%\StreamCap\node\node.exe
-```
-
 ## macOS Flet 说明
 
 StreamCap 使用 Flet 桌面模式。macOS 下 Flet 会使用 `Flet.app` 作为真正的窗口进程。
@@ -192,7 +144,7 @@ open dist/StreamCap.app
 
 ## 用户数据目录
 
-打包运行时，配置、日志、FFmpeg、Node.js 等可变数据不会写入应用包或安装目录。
+打包运行时，配置、日志、FFmpeg 等可变数据不会写入应用包或安装目录。
 
 位置：
 
@@ -211,7 +163,6 @@ Windows 默认录制保存目录为 `StreamCap.exe` 同级目录下的 `download
 
 ```bash
 python scripts/download_ffmpeg.py --platform all
-python scripts/download_nodejs.py --platform all
 ```
 
 打包：
@@ -226,8 +177,8 @@ python scripts/build.py
 python scripts/build.py --refresh-flet
 ```
 
-只打包应用，不内置 FFmpeg / Node.js：
+只打包应用，不内置 FFmpeg：
 
 ```bash
-python scripts/build.py --no-bundle-ffmpeg --no-bundle-node
+python scripts/build.py --no-bundle-ffmpeg
 ```
